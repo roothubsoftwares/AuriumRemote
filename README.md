@@ -1,27 +1,33 @@
 # M5Remote
 
-Espelho da tela e controle remoto do **M5Stack Cardputer** pela Wi-Fi, para desenvolvimento do
-Aurium OS. Funciona como um TeamViewer: o PC mostra o Cardputer desenhado com a tela de verdade
-dentro, ao vivo, e o teclado e o mouse do PC apertam as teclas do aparelho.
+Acesso remoto ao **M5Stack Cardputer** (Aurium OS) pela internet, no estilo do AnyDesk. Cada
+instalação (o Cardputer com o Aurium e este programa no Windows) tem um **ID de 9 dígitos**.
+No Cardputer, o app **Aurium Remote** mostra o ID; no PC, digitar esse ID e aceitar o pedido no
+aparelho abre uma janela com o Cardputer desenhado e a tela dele ao vivo, e o teclado e o mouse
+do PC apertam as teclas.
 
-> **Atenção:** o protocolo não tem senha nem criptografia. Qualquer um na mesma rede vê a tela
-> e controla o aparelho. É uma ferramenta de desenvolvimento: tire do firmware (ou ponha
-> autenticação) antes de qualquer versão pública.
+> **Atenção:** todo acesso precisa ser aceito no aparelho, e a ligação com o servidor é
+> criptografada (`wss://`), mas **não há criptografia de ponta a ponta**: o servidor
+> intermediário vê a tela e as teclas. Ferramenta de desenvolvimento; rever antes de qualquer
+> versão pública.
 
 ## Como usar
 
-1. Grave o firmware do Aurium com `-DAURIUM_M5REMOTE=1` (ou digite `m5remote on` no shell da serial).
-2. Deixe o Cardputer e o PC na mesma rede Wi-Fi.
-3. No PC (Windows, Python 3 com `pip install pillow numpy`):
+1. No Cardputer, com o Wi-Fi conectado, abra o app **Aurium Remote** e espere
+   "Pronto: digite este ID no PC".
+2. No PC (Windows, Python 3 com `pip install pillow numpy websockets`):
 
    ```powershell
-   python pc\m5remote.py              # acha o aparelho sozinho (anúncio UDP)
-   python pc\m5remote.py 10.0.0.22    # direto pelo IP, se o firewall barrar o anúncio
+   python pc\m5remote.py
    ```
 
-   O comando `m5remote` na serial do Cardputer mostra o IP e o estado.
+3. Digite o ID do Cardputer e clique em **Conectar** (ou clique num cartão de "Recentes").
+4. No Cardputer, aceite o pedido (**Sim**). Fechar a janela do Cardputer no PC encerra a sessão.
 
-### Controle (com a janela em foco)
+O ID do PC e as conexões recentes ficam em `%APPDATA%\M5Remote\config.json`. O Cardputer
+acessar o PC ainda não existe (o PC recusa esses pedidos).
+
+### Controle (com a janela do Cardputer em foco)
 
 | No PC | No Cardputer |
 |---|---|
@@ -34,44 +40,47 @@ dentro, ao vivo, e o teclado e o mouse do PC apertam as teclas do aparelho.
 | Ctrl | ctrl |
 | clique numa tecla da imagem | aperta a tecla (segurar o clique = segurar a tecla) |
 
-- Aa, ctrl, opt e alt clicados na imagem ficam presos e soltam depois da próxima tecla (ou com outro clique neles). Dois cliques no opt = toque no Opt.
-- A roda do mouse muda o tamanho; **Home** volta à tela com ~2" de diagonal. A janela fecha só pelo X (o Esc vai para o aparelho).
-- Alt + Espaço pode abrir o menu da janela do Windows; use F2 + Espaço.
+- Aa, ctrl, opt e alt clicados na imagem ficam presos e soltam depois da próxima tecla.
+- A roda do mouse muda o tamanho; **Home** volta à tela com ~2" de diagonal. A janela fecha só pelo X.
 
 ## Como funciona
 
-**No Cardputer** (`firmware/m5remote.cpp`): o aparelho não tem framebuffer (falta RAM), mas o
-ST7789 devolve os pixels pela SPI. A cada volta do loop o serviço lê 2 faixas de 8 linhas
-(3,8 KB de RAM, só enquanto o PC está conectado), compara o CRC com o da leitura anterior e
-manda só as faixas que mudaram. Tela parada não gasta rede. No máximo ~12 voltas pela tela por
-segundo: serve para acompanhar o trabalho, não é vídeo fluido.
+**Servidor** (`servidor/`, Cloudflare Workers, plano grátis): um Durable Object guarda quem está
+on-line pelo ID e repassa as mensagens entre os dois lados de uma sessão. Cada ID fica preso ao
+primeiro aparelho que o usou (o servidor guarda o SHA-256 de um segredo sorteado na instalação),
+então outro aparelho não toma o ID. Publicado em `https://aurium-remote.roothubsoftwares.workers.dev`.
 
-As teclas do PC entram na **matriz do teclado** como se fossem apertadas no aparelho
-(`teclado::remota`), então o Fn fixado, o toque no Opt, o Enter segurado e a repetição
-funcionam iguais. Uma tecla apertada e solta antes de uma varredura ainda é vista uma vez. Se o
-PC desconectar, todas as teclas são soltas.
+```powershell
+cd servidor; npx.cmd wrangler deploy     # publicar
+cd servidor; npx.cmd wrangler dev        # rodar no PC para testes (ws://127.0.0.1:8787/ws)
+```
 
-**No PC** (`pc/m5remote.py`): Tkinter + Pillow. Desenha `cardputer.png` e põe a tela recebida no
-retângulo preto (x 188, y 27, 237×133 na imagem original). O tamanho inicial é calculado pelas
-polegadas reais do monitor, para a tela ficar com ~2" de diagonal.
+**No Cardputer** (`firmware/m5remote.cpp`, no Aurium em `firmware/src/core/`): sem framebuffer, o
+serviço lê a tela pela SPI em faixas de 8 linhas e manda só as que mudaram (crua ou RLE), uma
+mensagem WebSocket fragmentada por volta, no máximo ~6 voltas por segundo. Só fica conectado com
+o app aberto ou numa sessão (o TLS custa ~45 KB de RAM). As teclas recebidas entram na matriz do
+teclado (`teclado::remota`). O app é `firmware/app_remote.cpp`.
 
-### Protocolo
+### Protocolo (WebSocket em `/ws`)
 
-- **UDP 5150** (broadcast da sub-rede, a cada 2 s): `AURIUM 5151 <nome do equipamento>`
-- **TCP 5151**, um cliente por vez (um novo toma o lugar do anterior).
-  - Aparelho → PC:
-    - `"AUR1"` `w` (u16 LE) `h` (u16 LE) `nome` (24 bytes): ao conectar
-    - `'S'` `y` (u8) `h` (u8) `pixels` (w × h × 2, RGB565 big-endian): uma faixa
-    - `'F'`: fim de uma volta pela tela (só quando algo mudou)
-  - PC → aparelho:
-    - `'K'` `x` `y` `estado`: aperta (1) ou solta (0) a tecla na posição da matriz (x = coluna 0 a 13, y = linha 0 a 3)
-    - `'R'`: solta todas
+Controle em JSON (texto):
+
+| De | Mensagem |
+|---|---|
+| os dois | `{"t":"ola","id","segredo","tipo":"m5"\|"pc","nome"}` → `registrado` ou `erro id_em_uso` |
+| quem quer acessar | `{"t":"pedir","para":"<id>"}` → o outro recebe `pedido {de,nome,tipo}`; erros `offline`, `ocupado`, `invalido`, `voce_mesmo` |
+| quem foi pedido | `{"t":"resposta","de","aceito"}` → `recusado`, ou `sessao {com,nome,tipo,papel}` para os dois (`controla` / `controlado`) |
+| os dois | `{"t":"fim"}` → os dois recebem `fim {motivo}` |
+
+Dados em binário, repassados ao outro lado da sessão:
+- aparelho → PC, uma mensagem por volta: `'I'` w h (u16 LE, só na primeira), faixas
+  `'S'` y h modo (0 cru, 1 RLE) n (u16 LE) dados, e `'F'`. RGB565 big-endian; RLE = (repetições u8, pixel u16 BE).
+- PC → aparelho: `'K'` x y estado (tecla na matriz, x = coluna 0 a 13, y = linha 0 a 3) e `'R'` (solta todas).
 
 ## Arquivos
 
 | Arquivo | O que é |
 |---|---|
-| `pc/m5remote.py` | programa do PC |
-| `pc/cardputer.png` | desenho do Cardputer (763×487) |
-| `firmware/m5remote.h`, `firmware/m5remote.cpp` | serviço do firmware (no Aurium: `firmware/src/core/`) |
-| `firmware/integracao-aurium.diff` | o que muda no resto do Aurium: `teclado::remota` / `soltarRemotas`, a chamada em `sistema::tick()`, o comando `m5remote` do shell e a opção `AURIUM_M5REMOTE` |
+| `pc/m5remote.py`, `pc/cardputer.png` | programa do PC e desenho do Cardputer (763×487) |
+| `servidor/` | Worker + Durable Object (`src/index.js`, `wrangler.toml`) |
+| `firmware/` | cópia do lado do Cardputer (`m5remote.*` e o app `app_remote.*`) |

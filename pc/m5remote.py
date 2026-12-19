@@ -1,47 +1,54 @@
-"""M5Remote: espelho da tela e controle do Cardputer pela Wi-Fi (ferramenta de desenvolvimento do Aurium OS).
+"""M5Remote: acesso ao Cardputer (Aurium OS) pela internet, estilo AnyDesk.
 
-Mostra o Cardputer desenhado (cardputer.png) com a tela de verdade dentro, ao vivo.
-O aparelho precisa estar na mesma rede Wi-Fi que o PC e com o M5Remote ligado
-(firmware com -DAURIUM_M5REMOTE=1, ou "m5remote on" no shell da serial).
+Cada instalação (o Cardputer com o Aurium, este programa no Windows) tem um ID de 9 dígitos.
+No Cardputer, abra o app Aurium Remote: ele mostra o ID e fica esperando. Aqui, digite esse
+ID e clique em Conectar; no Cardputer, aceite o pedido. A janela mostra o Cardputer desenhado
+com a tela dele ao vivo, e o teclado e o mouse do PC apertam as teclas.
+
+Tudo passa pelo servidor intermediário (servidor/, Cloudflare Workers), por wss://.
 
 Uso:
-    python m5remote.py                 acha o aparelho sozinho (anúncio UDP na porta 5150)
-    python m5remote.py 192.168.0.42    conecta direto no IP (se o firewall barrar o anúncio)
-    python m5remote.py --escala 2.5    tamanho fixo (1 = a imagem no tamanho original)
+    python m5remote.py                       abre a janela principal
+    python m5remote.py --servidor URL        outro servidor (ex.: ws://127.0.0.1:8787/ws para testes)
 
-Controle (a janela precisa estar em foco):
+Controle (com a janela do Cardputer em foco):
     - o teclado do PC digita no Cardputer (letras, números, símbolos, Enter, Backspace, Tab, Espaço);
     - setas = Fn + ; . , /   ·   Esc = Fn + `   ·   Ctrl = ctrl;
     - F1 = fn   ·   Alt esquerdo ou F2 = opt   ·   F3 = alt;
     - clicar numa tecla da imagem aperta a tecla (segurar o clique = segurar a tecla).
-      Aa, ctrl, opt e alt ficam presos com um clique (ficam marcados) e soltam com o
-      próximo clique nelas ou depois da próxima tecla. Dois cliques no opt = toque no Opt.
+      Aa, ctrl, opt e alt ficam presos com um clique e soltam depois da próxima tecla.
 Roda do mouse muda o tamanho; Home volta ao tamanho de 2 polegadas.
 
-ATENÇÃO: o protocolo não tem senha nem criptografia (só para desenvolvimento).
-Requer: Pillow e numpy (pip install pillow numpy).
+Requer: Pillow, numpy e websockets (pip install pillow numpy websockets).
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ctypes
+import json
+import os
 import queue
-import socket
+import secrets
 import struct
 import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
+from tkinter import messagebox
 
 import numpy as np
+import websockets
 from PIL import Image, ImageTk
+
+SERVIDOR = "wss://aurium-remote.roothubsoftwares.workers.dev/ws"
+CONFIG = Path(os.environ.get("APPDATA", Path.home())) / "M5Remote" / "config.json"
+AZUL = "#008EB5"
 
 AQUI = Path(__file__).resolve().parent
 MOLDURA = AQUI / "cardputer.png"
-PORTA_UDP = 5150
-PORTA_TCP = 5151
 
 # Retângulo preto da tela dentro de cardputer.png (medido pelos pixels; 763x487).
 TELA_X, TELA_Y, TELA_W, TELA_H = 188, 27, 237, 133
@@ -110,106 +117,6 @@ def escala_padrao() -> float:
     return max(1.0, min(4.0, DIAGONAL_POL * dpi_fisico() / diag_px))
 
 
-# --------------------------------------------------------------------------------------------
-# Rede
-# --------------------------------------------------------------------------------------------
-
-class Receptor(threading.Thread):
-    """Acha o aparelho, conecta e monta os quadros. Manda para a janela pela fila."""
-
-    def __init__(self, ip_fixo: str | None, fila: queue.Queue):
-        super().__init__(daemon=True)
-        self.ip_fixo = ip_fixo
-        self.fila = fila
-        self.parar = False
-        self.sock: socket.socket | None = None
-        self.trava = threading.Lock()
-
-    def enviar(self, dados: bytes) -> None:
-        with self.trava:
-            s = self.sock
-        if s is None:
-            return
-        try:
-            s.sendall(dados)
-        except OSError:
-            pass
-
-    def status(self, texto: str) -> None:
-        self.fila.put(("status", texto))
-
-    def procurar(self) -> tuple[str, int, str] | None:
-        if self.ip_fixo:
-            return self.ip_fixo, PORTA_TCP, self.ip_fixo
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("", PORTA_UDP))
-        s.settimeout(1.0)
-        self.status("Procurando o Cardputer na rede (UDP 5150)...")
-        try:
-            while not self.parar:
-                try:
-                    dados, (ip, _) = s.recvfrom(256)
-                except socket.timeout:
-                    continue
-                partes = dados.decode("utf-8", "replace").split(" ", 2)
-                if len(partes) >= 2 and partes[0] == "AURIUM":
-                    return ip, int(partes[1]), partes[2] if len(partes) > 2 else ip
-        finally:
-            s.close()
-        return None
-
-    def run(self) -> None:
-        while not self.parar:
-            alvo = self.procurar()
-            if not alvo:
-                return
-            ip, porta, nome = alvo
-            self.status(f"Conectando em {nome} ({ip})...")
-            try:
-                self.sessao(ip, porta)
-            except (OSError, ConnectionError) as e:
-                self.status(f"Conexão perdida ({e}). Tentando de novo...")
-            with self.trava:
-                self.sock = None
-            time.sleep(1.5)
-
-    def sessao(self, ip: str, porta: int) -> None:
-        with socket.create_connection((ip, porta), timeout=5) as s:
-            s.settimeout(10)
-            with self.trava:
-                self.sock = s
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            arq = s.makefile("rb", buffering=65536)
-
-            def ler(n: int) -> bytes:
-                b = arq.read(n)
-                if not b or len(b) < n:
-                    raise ConnectionError("o aparelho fechou a conexão")
-                return b
-
-            ola = ler(32)
-            if ola[:4] != b"AUR1":
-                raise ConnectionError("resposta desconhecida")
-            w, h = struct.unpack("<HH", ola[4:8])
-            nome = ola[8:32].split(b"\0")[0].decode("utf-8", "replace")
-            tela = np.zeros((h, w), dtype=">u2")
-            self.fila.put(("conectado", f"{nome} ({ip})", w, h))
-            quadros, t0 = 0, time.time()
-            while not self.parar:
-                tipo = ler(1)
-                if tipo == b"S":
-                    y, fh = ler(2)
-                    tela[y:y + fh] = np.frombuffer(ler(w * fh * 2), dtype=">u2").reshape(fh, w)
-                elif tipo == b"F":
-                    self.fila.put(("quadro", tela.copy()))
-                    quadros += 1
-                    if time.time() - t0 >= 2:
-                        self.fila.put(("fps", quadros / (time.time() - t0)))
-                        quadros, t0 = 0, time.time()
-                else:
-                    raise ConnectionError(f"byte inesperado {tipo!r}")
-
 
 def rgb565_para_rgb(px: np.ndarray) -> np.ndarray:
     v = px.astype(np.uint16)
@@ -219,21 +126,148 @@ def rgb565_para_rgb(px: np.ndarray) -> np.ndarray:
     return np.dstack(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
 
 
+def formatar_id(i: str) -> str:
+    return f"{i[0:3]} {i[3:6]} {i[6:9]}" if len(i) == 9 else i
+
+
 # --------------------------------------------------------------------------------------------
-# Janela
+# Configuração: ID deste PC (com o segredo que prende o ID a ele) e as conexões recentes
 # --------------------------------------------------------------------------------------------
 
-class Janela:
-    def __init__(self, raiz: tk.Tk, ip: str | None, escala: float | None):
-        self.raiz = raiz
-        self.escala_inicial = escala or escala_padrao()
+def carregar_config() -> dict:
+    try:
+        c = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        c = {}
+    if not (isinstance(c.get("id"), str) and len(c["id"]) == 9 and c["id"].isdigit() and len(c.get("segredo", "")) >= 32):
+        c["id"] = str(100_000_000 + secrets.randbelow(900_000_000))
+        c["segredo"] = secrets.token_hex(16)
+    c.setdefault("recentes", [])
+    salvar_config(c)
+    return c
+
+
+def salvar_config(c: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(c, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------------
+# Rede: WebSocket com o servidor, numa thread com o asyncio. Fala com a janela por filas.
+# --------------------------------------------------------------------------------------------
+
+class Rede(threading.Thread):
+    def __init__(self, url: str, cfg: dict, fila: queue.Queue):
+        super().__init__(daemon=True)
+        self.url, self.cfg, self.fila = url, cfg, fila
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.ws = None
+        self.tela: np.ndarray | None = None
+
+    # chamadas da janela (outra thread)
+    def mandar_json(self, obj: dict) -> None:
+        self._mandar(json.dumps(obj))
+
+    def mandar_bytes(self, b: bytes) -> None:
+        self._mandar(b)
+
+    def _mandar(self, m) -> None:
+        if self.loop and self.ws:
+            asyncio.run_coroutine_threadsafe(self._enviar(m), self.loop)
+
+    async def _enviar(self, m) -> None:
+        try:
+            if self.ws:
+                await self.ws.send(m)
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.loop.run_until_complete(self.principal())
+
+    async def principal(self) -> None:
+        espera = 1
+        while True:
+            self.fila.put(("rede", "conectando"))
+            try:
+                async with websockets.connect(self.url, ping_interval=20, max_size=4 * 1024 * 1024) as ws:
+                    self.ws = ws
+                    await ws.send(json.dumps({"t": "ola", "id": self.cfg["id"], "segredo": self.cfg["segredo"],
+                                              "tipo": "pc", "nome": os.environ.get("COMPUTERNAME", "PC")[:32]}))
+                    espera = 1
+                    async for m in ws:
+                        if isinstance(m, bytes):
+                            self.binario(m)
+                        else:
+                            try:
+                                d = json.loads(m)
+                            except ValueError:
+                                continue
+                            if d.get("t") == "erro" and d.get("motivo") == "id_em_uso":
+                                # O ID sorteado já é de outro aparelho: sorteia outro.
+                                self.cfg["id"] = str(100_000_000 + secrets.randbelow(900_000_000))
+                                self.cfg["segredo"] = secrets.token_hex(16)
+                                salvar_config(self.cfg)
+                                break
+                            self.fila.put(("msg", d))
+            except Exception as e:
+                self.fila.put(("rede", f"erro: {e}"))
+            self.ws = None
+            await asyncio.sleep(espera)
+            espera = min(espera * 2, 15)
+
+    def binario(self, m: bytes) -> None:
+        """Uma volta pela tela: 'I' w h (opcional), faixas 'S' y h modo n dados, e 'F'."""
+        i, n = 0, len(m)
+        while i < n:
+            c = m[i]
+            if c == ord("I"):
+                w, h = struct.unpack_from("<HH", m, i + 1)
+                self.tela = np.zeros((h, w), dtype=">u2")
+                i += 5
+            elif c == ord("S"):
+                y, fh, modo = m[i + 1], m[i + 2], m[i + 3]
+                (tam,) = struct.unpack_from("<H", m, i + 4)
+                dados = m[i + 6:i + 6 + tam]
+                i += 6 + tam
+                if self.tela is None:
+                    continue
+                w = self.tela.shape[1]
+                if modo == 0:
+                    px = np.frombuffer(dados, dtype=">u2")
+                else:
+                    r = np.frombuffer(dados, dtype=np.uint8).reshape(-1, 3)
+                    px = np.repeat(r[:, 1:].copy().view(">u2").reshape(-1), r[:, 0])
+                if px.size == w * fh:
+                    self.tela[y:y + fh] = px.reshape(fh, w)
+            elif c == ord("F"):
+                if self.tela is not None:
+                    self.fila.put(("quadro", self.tela.copy()))
+                i += 1
+            else:
+                break
+
+
+# --------------------------------------------------------------------------------------------
+# Janela do Cardputer
+# --------------------------------------------------------------------------------------------
+
+class Visualizador:
+    """Janela com o desenho do Cardputer e a tela dele ao vivo; teclado e mouse controlam."""
+
+    def __init__(self, mestre: tk.Tk, titulo: str, enviar, ao_fechar):
+        self.enviar = enviar          # manda bytes ao aparelho (pela sessão)
+        self.ao_fechar = ao_fechar
+        self.raiz = raiz = tk.Toplevel(mestre)
+        self.escala_inicial = escala_padrao()
         self.escala = self.escala_inicial
         self.moldura_orig = Image.open(MOLDURA).convert("RGBA")
         self.tela = Image.new("RGB", (240, 135), "black")
         self.conectado_em = ""
         self.fps = 0.0
 
-        raiz.title("M5Remote - Cardputer")
+        raiz.title(f"M5Remote - {titulo}")
         raiz.configure(bg=FUNDO)
         self.canvas = tk.Canvas(raiz, bg=FUNDO, highlightthickness=0)
         self.canvas.pack()
@@ -257,11 +291,11 @@ class Janela:
         self.canvas.bind("<ButtonPress-1>", self.clique_aperta)
         self.canvas.bind("<ButtonRelease-1>", self.clique_solta)
         raiz.protocol("WM_DELETE_WINDOW", self.fechar)
-
-        self.fila: queue.Queue = queue.Queue()
-        self.receptor = Receptor(ip, self.fila)
-        self.receptor.start()
-        raiz.after(15, self.consumir)
+        self.status = "Conectado: " + titulo
+        self.conectado_em = titulo
+        self.quadros, self.t_fps = 0, time.time()
+        self.atualizar_rotulo()
+        raiz.focus_force()
 
     # --- Controle ---------------------------------------------------------------------------
 
@@ -269,7 +303,7 @@ class Janela:
         n = self.apertadas.get(pos, 0)
         self.apertadas[pos] = n + 1
         if n == 0:
-            self.receptor.enviar(bytes((ord("K"), pos[0], pos[1], 1)))
+            self.enviar(bytes((ord("K"), pos[0], pos[1], 1)))
             self.marcar(pos, True)
 
     def soltar(self, pos: tuple[int, int]) -> None:
@@ -278,7 +312,7 @@ class Janela:
             return
         if n == 1:
             del self.apertadas[pos]
-            self.receptor.enviar(bytes((ord("K"), pos[0], pos[1], 0)))
+            self.enviar(bytes((ord("K"), pos[0], pos[1], 0)))
             self.marcar(pos, False)
         else:
             self.apertadas[pos] = n - 1
@@ -299,7 +333,7 @@ class Janela:
         for p in list(self.apertadas):
             self.apertadas[p] = 1
             self.soltar(p)
-        self.receptor.enviar(b"R")
+        self.enviar(b"R")
 
     def posicoes_do_evento(self, e: tk.Event) -> list[tuple[int, int]] | None:
         if e.keysym in IGNORAR:
@@ -378,8 +412,8 @@ class Janela:
 
     def fechar(self) -> None:
         self.soltar_tudo()
-        self.receptor.parar = True
-        self.raiz.after(100, self.raiz.destroy)
+        self.ao_fechar()
+        self.raiz.destroy()
 
     def mudar_escala(self, fator: float | None) -> None:
         self.escala = self.escala_inicial if fator is None else max(0.6, min(5.0, self.escala * fator))
@@ -418,41 +452,193 @@ class Janela:
         partes.append("F1 fn · Alt/F2 opt · F3 alt")
         self.rotulo.config(text="   ·   ".join(p for p in partes if p))
 
+    def quadro(self, tela: np.ndarray) -> None:
+        self.tela = Image.fromarray(rgb565_para_rgb(tela), "RGB")
+        self.desenhar_tela()
+        self.quadros += 1
+        if time.time() - self.t_fps >= 2:
+            self.fps = self.quadros / (time.time() - self.t_fps)
+            self.quadros, self.t_fps = 0, time.time()
+            self.atualizar_rotulo()
+
+
+# --------------------------------------------------------------------------------------------
+# Janela principal (estilo AnyDesk)
+# --------------------------------------------------------------------------------------------
+
+MOTIVOS = {
+    "offline": "Esse aparelho não está disponível. No Cardputer, abra o app Aurium Remote.",
+    "ocupado": "Esse aparelho já está numa sessão.",
+    "invalido": "ID inválido.",
+    "voce_mesmo": "Esse é o ID deste PC.",
+}
+
+
+class Principal:
+    def __init__(self, raiz: tk.Tk, url: str):
+        self.raiz = raiz
+        self.cfg = carregar_config()
+        self.fila: queue.Queue = queue.Queue()
+        self.rede = Rede(url, self.cfg, self.fila)
+        self.visor: Visualizador | None = None
+        self.sessao_com = ""
+
+        raiz.title("M5Remote")
+        raiz.configure(bg="#F4F4F4")
+        raiz.geometry("760x480")
+        raiz.minsize(620, 400)
+
+        # Topo: logo + caixa do ID remoto + Conectar
+        topo = tk.Frame(raiz, bg="#FFFFFF", height=56)
+        topo.pack(fill="x")
+        tk.Label(topo, text="◆ M5Remote", bg="#FFFFFF", fg=AZUL, font=("Segoe UI Semibold", 13)).pack(side="left", padx=(16, 12), pady=12)
+        self.ponto = tk.Label(topo, text="●", bg="#FFFFFF", fg="#B0B0B0", font=("Segoe UI", 12))
+        self.ponto.pack(side="left")
+        self.caixa = tk.Entry(topo, font=("Segoe UI", 12), relief="solid", bd=1, fg="#333333",
+                              highlightthickness=1, highlightcolor=AZUL, highlightbackground="#D0D0D0")
+        self.caixa.pack(side="left", fill="x", expand=True, padx=10, pady=12, ipady=4)
+        self.caixa.insert(0, "")
+        self.caixa.bind("<Return>", lambda e: self.conectar())
+        self.botao = tk.Button(topo, text="Conectar  →", command=self.conectar, bg=AZUL, fg="white",
+                               activebackground="#007090", activeforeground="white", relief="flat",
+                               font=("Segoe UI Semibold", 11), padx=14, cursor="hand2")
+        self.botao.pack(side="left", padx=(0, 16), pady=12)
+        tk.Frame(raiz, bg="#E0E0E0", height=1).pack(fill="x")
+
+        # Seu ID
+        meio = tk.Frame(raiz, bg="#F4F4F4")
+        meio.pack(fill="x", pady=(28, 8))
+        tk.Label(meio, text="Seu ID", bg="#F4F4F4", fg="#555555", font=("Segoe UI", 15)).pack(side="left", padx=(40, 18))
+        self.rotulo_id = tk.Label(meio, text=formatar_id(self.cfg["id"]), bg="#F4F4F4", fg=AZUL,
+                                  font=("Segoe UI Semibold", 34))
+        self.rotulo_id.pack(side="left")
+        self.status = tk.Label(raiz, text="", bg="#F4F4F4", fg="#666666", font=("Segoe UI", 10), anchor="w")
+        self.status.pack(fill="x", padx=42)
+
+        # Recentes
+        tk.Label(raiz, text="Recentes", bg="#F4F4F4", fg=AZUL, font=("Segoe UI Semibold", 12), anchor="w").pack(fill="x", padx=40, pady=(26, 2))
+        tk.Frame(raiz, bg="#D0D0D0", height=1).pack(fill="x", padx=40)
+        self.recentes = tk.Frame(raiz, bg="#F4F4F4")
+        self.recentes.pack(fill="both", expand=True, padx=40, pady=10)
+        self.desenhar_recentes()
+
+        self.rede.start()
+        raiz.after(15, self.consumir)
+
+    # --- telas --------------------------------------------------------------------------
+
+    def dizer(self, texto: str, cor: str = "#666666") -> None:
+        self.status.config(text=texto, fg=cor)
+
+    def desenhar_recentes(self) -> None:
+        for w in self.recentes.winfo_children():
+            w.destroy()
+        if not self.cfg["recentes"]:
+            tk.Label(self.recentes, text="Nenhuma conexão ainda. No Cardputer, abra o app Aurium Remote e digite o ID dele acima.",
+                     bg="#F4F4F4", fg="#888888", font=("Segoe UI", 10)).pack(anchor="w")
+            return
+        for r in self.cfg["recentes"][:8]:
+            cartao = tk.Frame(self.recentes, bg="#FFFFFF", highlightthickness=1, highlightbackground="#DDDDDD", cursor="hand2")
+            cartao.pack(side="left", padx=(0, 10), ipadx=10, ipady=8, anchor="n")
+            l1 = tk.Label(cartao, text=r.get("nome") or "Cardputer", bg="#FFFFFF", fg="#333333", font=("Segoe UI Semibold", 11))
+            l2 = tk.Label(cartao, text=formatar_id(r["id"]), bg="#FFFFFF", fg=AZUL, font=("Segoe UI", 11))
+            l1.pack(anchor="w", padx=10, pady=(8, 0))
+            l2.pack(anchor="w", padx=10, pady=(0, 8))
+            for w in (cartao, l1, l2):
+                w.bind("<Button-1>", lambda e, i=r["id"]: self.conectar(i))
+
+    def lembrar(self, ident: str, nome: str) -> None:
+        rec = [r for r in self.cfg["recentes"] if r["id"] != ident]
+        rec.insert(0, {"id": ident, "nome": nome})
+        self.cfg["recentes"] = rec[:8]
+        salvar_config(self.cfg)
+        self.desenhar_recentes()
+
+    # --- ações --------------------------------------------------------------------------
+
+    def conectar(self, ident: str | None = None) -> None:
+        alvo = "".join(ch for ch in (ident or self.caixa.get()) if ch.isdigit())
+        if len(alvo) != 9:
+            self.dizer("Digite os 9 números do ID do Cardputer.", "#B00020")
+            return
+        if self.visor:
+            self.dizer("Feche a sessão aberta antes de abrir outra.", "#B00020")
+            return
+        self.caixa.delete(0, "end")
+        self.caixa.insert(0, formatar_id(alvo))
+        self.dizer(f"Pedindo acesso a {formatar_id(alvo)}… aceite no Cardputer.")
+        self.rede.mandar_json({"t": "pedir", "para": alvo})
+
+    def abrir_sessao(self, d: dict) -> None:
+        self.sessao_com = d.get("com", "")
+        nome = d.get("nome") or "Cardputer"
+        self.lembrar(self.sessao_com, nome)
+        self.dizer(f"Em sessão com {nome} ({formatar_id(self.sessao_com)}).", "#2E7D32")
+        self.visor = Visualizador(self.raiz, f"{nome} ({formatar_id(self.sessao_com)})",
+                                  self.rede.mandar_bytes, self.fechar_sessao)
+
+    def fechar_sessao(self) -> None:
+        self.rede.mandar_json({"t": "fim"})
+        self.visor = None
+        self.dizer("Sessão encerrada.")
+
     def consumir(self) -> None:
         ultimo = None
         try:
             while True:
-                msg = self.fila.get_nowait()
-                if msg[0] == "quadro":
-                    ultimo = msg[1]  # só o mais novo vale a pena desenhar
-                elif msg[0] == "status":
-                    self.conectado_em = ""
-                    self.atualizar_rotulo(msg[1])
-                elif msg[0] == "conectado":
-                    self.conectado_em = msg[1]
-                    self.atualizar_rotulo(f"Conectado: {msg[1]}")
-                elif msg[0] == "fps":
-                    self.fps = msg[1]
-                    self.atualizar_rotulo()
+                tipo, *resto = self.fila.get_nowait()
+                if tipo == "quadro":
+                    ultimo = resto[0]
+                elif tipo == "rede":
+                    self.ponto.config(fg="#B0B0B0")
+                    self.dizer("Conectando ao servidor…" if resto[0] == "conectando" else f"Sem servidor ({resto[0]}). Tentando de novo…")
+                    if self.visor:
+                        self.visor.raiz.destroy()
+                        self.visor = None
+                elif tipo == "msg":
+                    self.mensagem(resto[0])
         except queue.Empty:
             pass
-        if ultimo is not None:
-            self.tela = Image.fromarray(rgb565_para_rgb(ultimo), "RGB")
-            self.desenhar_tela()
+        if ultimo is not None and self.visor:
+            self.visor.quadro(ultimo)
         self.raiz.after(15, self.consumir)
+
+    def mensagem(self, d: dict) -> None:
+        t = d.get("t")
+        if t == "registrado":
+            self.ponto.config(fg="#2E9E44")
+            self.rotulo_id.config(text=formatar_id(d.get("id", self.cfg["id"])))
+            self.dizer("Pronto. Conectado ao servidor.")
+        elif t == "sessao":
+            if d.get("papel") == "controla":
+                self.abrir_sessao(d)
+            else:
+                self.rede.mandar_json({"t": "fim"})
+        elif t == "recusado":
+            self.dizer(f"O aparelho {formatar_id(d.get('por', ''))} recusou o acesso.", "#B00020")
+        elif t == "pedido":
+            # O Cardputer acessando este PC ainda não existe: recusa e avisa.
+            self.rede.mandar_json({"t": "resposta", "de": d.get("de", ""), "aceito": False})
+            self.dizer(f"{d.get('nome') or 'Um aparelho'} pediu para acessar este PC (ainda não suportado; recusado).")
+        elif t == "fim":
+            if self.visor:
+                self.visor.raiz.destroy()
+                self.visor = None
+            self.dizer(f"Sessão encerrada ({d.get('motivo', '')}).")
+        elif t == "erro":
+            self.dizer(MOTIVOS.get(d.get("motivo", ""), f"Erro: {d.get('motivo')}"), "#B00020")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="M5Remote: espelho da tela e controle do Cardputer (Aurium OS) pela Wi-Fi")
-    ap.add_argument("ip", nargs="?", help="IP do Cardputer (sem ele, acha pelo anúncio UDP)")
-    ap.add_argument("--escala", type=float, help="tamanho da imagem (1 = original)")
+    ap = argparse.ArgumentParser(description="M5Remote: acesso ao Cardputer (Aurium OS) pela internet")
+    ap.add_argument("--servidor", default=SERVIDOR, help="endereço do servidor (wss://.../ws)")
     a = ap.parse_args()
     if not MOLDURA.exists():
         print(f"falta a imagem {MOLDURA}", file=sys.stderr)
         return 1
     escala_padrao()  # liga o DPI-aware antes de criar a janela
     raiz = tk.Tk()
-    Janela(raiz, a.ip, a.escala)
+    Principal(raiz, a.servidor)
     raiz.mainloop()
     return 0
 

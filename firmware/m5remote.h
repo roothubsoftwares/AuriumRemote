@@ -1,32 +1,63 @@
 #pragma once
-// M5Remote: espelho da tela e controle pela Wi-Fi (ferramenta de desenvolvimento, estilo TeamViewer).
+// Aurium Remote: acesso a este aparelho pela internet, estilo AnyDesk (2026-12-19).
 //
-// ATENÇÃO: sem senha nem criptografia. Qualquer um na mesma rede vê a tela. Existe só para
-// acelerar o desenvolvimento; tem de sair (ou ganhar autenticação) antes de uma versão pública.
-// Liga com -DAURIUM_M5REMOTE=1 no platformio.ini e pelo comando "m5remote on|off" na serial.
+// Cada instalação tem um ID de 9 dígitos (e um segredo que prende o ID ao aparelho), na
+// NVS. Com o app Aurium Remote aberto, o aparelho se conecta ao servidor intermediário
+// (Cloudflare Workers, wss://, só a raiz de confiança gravada aqui) e fica esperando. Um
+// PC com o M5Remote digita o ID, a pessoa aceita no pop-up, e o PC passa a ver a tela e
+// apertar as teclas. Sem o "Aceitar", ninguém entra.
 //
-// Como funciona (sem framebuffer, seção 6): a tela devolve os pixels pela SPI. A cada volta
-// do loop o serviço lê 2 faixas de 8 linhas (3,8 KB, o mesmo buffer de sempre), compara o
-// CRC com o da última leitura e manda pela rede só as faixas que mudaram.
+// Tela: lida pela SPI (sem framebuffer, seção 6), 2 faixas de 8 linhas por volta do loop;
+// só as faixas que mudaram vão, cada uma crua ou em RLE (o que for menor). Uma volta pela
+// tela inteira vira UMA mensagem WebSocket, mandada em fragmentos (uma faixa por vez), para
+// gastar pouca RAM e poucas mensagens no servidor:
+//   'S' y(u8) h(u8) modo(u8: 0 cru, 1 RLE) n(u16 LE) dados[n]   ... repetido ...   'F'
+//   cru: w*h pixels RGB565 big-endian; RLE: (repetições u8, pixel u16 big-endian)...
+// No começo da sessão vai antes 'I' w(u16 LE) h(u16 LE). Do PC chegam 'K' x y estado
+// (tecla da matriz apertada/solta) e 'R' (soltar todas).
 //
-// Rede:
-//   - UDP 5150 (broadcast, a cada 2 s): "AURIUM 5151 <nome do equipamento>"
-//   - TCP 5151 (um cliente por vez). Aparelho -> PC:
-//       "AUR1" w(u16 LE) h(u16 LE) nome(24 bytes)   ao conectar
-//       'S' y(u8) h(u8) pixels(w*h*2, RGB565 big-endian)   uma faixa
-//       'F'                                         fim de uma volta pela tela
-//     PC -> aparelho (controle remoto): 'K' x y estado  aperta (1) ou solta (0) a tecla na
-//       posição da matriz (x = coluna 0 a 13, y = linha 0 a 3); 'R' solta todas.
+// RAM: ~45 KB do TLS enquanto conectado ao servidor, mais 3,8 KB da faixa na sessão. Fica
+// conectado só com o app aberto ou durante uma sessão.
+
+#include <stdint.h>
 
 namespace m5remote {
 
+enum class Estado : uint8_t {
+    Desligado,
+    SemWifi,       // quer conectar, mas o Wi-Fi não está conectado
+    Conectando,
+    Pronto,        // registrado no servidor, esperando pedidos
+    Pedido,        // alguém pediu para acessar: falta aceitar ou recusar
+    EmSessao,
+    Erro,          // falhou; tenta de novo sozinho
+};
+
+// O app (ou o shell) quer o aparelho disponível. Desligar fecha a conexão, a não ser
+// que haja uma sessão (aí desliga quando a sessão acabar).
 void ligar(bool sim);
 bool ligado();
-bool clienteConectado();
 
-// Chamado pelo sistema::tick(), no mesmo laço que desenha (a SPI não é dividida entre tarefas).
+Estado estado();
+const char* id();          // "482913057"
+void idFormatado(char* out12);  // "482 913 057"
+
+// Pedido pendente (Estado::Pedido): quem quer acessar.
+const char* pedidoDe();    // ID
+const char* pedidoNome();  // nome do equipamento de quem pediu
+void responder(bool aceitar);
+
+const char* sessaoCom();   // ID do outro lado durante a sessão
+const char* sessaoNome();
+void encerrarSessao();
+
+const char* ultimoErro();
+
+// Chamado pelo sistema::tick().
 void atualizar();
-
 void imprimirEstado();
+
+// Teste: outro servidor ("10.0.0.200:8787", semTls para o "wrangler dev"), ou "padrao".
+void definirServidor(const char* hostPorta, bool semTls);
 
 }  // namespace m5remote

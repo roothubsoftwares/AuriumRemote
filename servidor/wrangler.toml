@@ -1,0 +1,12 @@
+name = "aurium-remote"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "CENTRAL"
+class_name = "Central"
+
+# Plano grátis: Durable Object guardado em SQLite.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Central"]
