@@ -18,7 +18,15 @@
 //
 // RAM: ~45 KB do TLS enquanto conectado ao servidor, mais 3,8 KB da faixa na sessão. Fica
 // conectado só com o app aberto ou durante uma sessão.
+//
+// O contrário (2026-12-19): o aparelho pede para acessar um PC pelo ID dele (pedir), o PC
+// aceita na tela dele, e o PC manda a tela em JPEG de 240x135, uma mensagem 'J' + jpeg por
+// vez; o aparelho só recebe a próxima depois de mandar 'A' (desenhou), então nunca acumula.
+// Do aparelho para o PC vão as entradas (app_remote): 'C' utf8 (texto), 'V' tecla ctrl alt,
+// 'M' dx dy (i16 LE, em pixels da tela do M5), 'B' botão ação, 'W' rolagem (i8), 'Z' zoom.
+// O quadro fica num buffer de 32 KB só enquanto a sessão dura.
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace m5remote {
@@ -29,7 +37,9 @@ enum class Estado : uint8_t {
     Conectando,
     Pronto,        // registrado no servidor, esperando pedidos
     Pedido,        // alguém pediu para acessar: falta aceitar ou recusar
-    EmSessao,
+    EmSessao,      // um PC está vendo e controlando este aparelho
+    Pedindo,       // este aparelho pediu para acessar um PC: esperando o PC aceitar
+    Vendo,         // este aparelho está vendo e controlando um PC
     Erro,          // falhou; tenta de novo sozinho
 };
 
@@ -52,6 +62,19 @@ const char* sessaoNome();
 void encerrarSessao();
 
 const char* ultimoErro();
+
+// Pedir para acessar outro aparelho (um PC) pelo ID de 9 dígitos. Só com Estado::Pronto.
+bool pedir(const char* id9);
+// Por que o último pedido não virou sessão: "recusado", "offline", "ocupado", "invalido",
+// "voce_mesmo" ou "" (sem resposta ainda / deu certo).
+const char* resultadoPedido();
+
+// Estado::Vendo: o quadro mais novo do PC (JPEG), se ainda não foi desenhado. Depois de
+// desenhar, chamar quadroDesenhado() (manda 'A' ao PC, que libera o próximo).
+bool quadro(const uint8_t*& jpg, size_t& n);
+void quadroDesenhado();
+// Estado::Vendo: manda uma entrada (teclas, mouse) ao PC.
+void mandarEntrada(const uint8_t* p, size_t n);
 
 // Chamado pelo sistema::tick().
 void atualizar();

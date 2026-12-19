@@ -4,9 +4,10 @@ Acesso remoto ao **M5Stack Cardputer** (Aurium OS) pela internet, no estilo do A
 instalação (o Cardputer com o Aurium e este programa no Windows) tem um **ID de 9 dígitos**.
 No Cardputer, o app **Aurium Remote** mostra o ID; no PC, digitar esse ID e aceitar o pedido no
 aparelho abre uma janela com o Cardputer desenhado e a tela dele ao vivo, e o teclado e o mouse
-do PC apertam as teclas.
+do PC apertam as teclas. Também funciona ao contrário: o Cardputer digita o ID do PC e, com o
+aceite no PC, vê a tela dele e controla o mouse e o teclado.
 
-> **Atenção:** todo acesso precisa ser aceito no aparelho, e a ligação com o servidor é
+> **Atenção:** todo acesso precisa ser aceito no lado acessado, e a ligação com o servidor é
 > criptografada (`wss://`), mas **não há criptografia de ponta a ponta**: o servidor
 > intermediário vê a tela e as teclas. Ferramenta de desenvolvimento; rever antes de qualquer
 > versão pública.
@@ -24,8 +25,28 @@ do PC apertam as teclas.
 3. Digite o ID do Cardputer e clique em **Conectar** (ou clique num cartão de "Recentes").
 4. No Cardputer, aceite o pedido (**Sim**). Fechar a janela do Cardputer no PC encerra a sessão.
 
-O ID do PC e as conexões recentes ficam em `%APPDATA%\M5Remote\config.json`. O Cardputer
-acessar o PC ainda não existe (o PC recusa esses pedidos).
+O ID do PC e as conexões recentes ficam em `%APPDATA%\M5Remote\config.json`.
+
+### O Cardputer acessando o PC
+
+1. Deixe o `m5remote.py` aberto no PC.
+2. No Cardputer, no Aurium Remote, Enter em **Acessar um PC** e digite o ID do PC (os números
+   grandes da janela do M5Remote).
+3. No PC, aceite o pedido. Enquanto durar, uma faixa vermelha "Controlado por…" fica no alto da
+   tela, com **Encerrar**.
+
+No Cardputer a tela do PC aparece em tela cheia. Começa no modo **mouse**; um toque no **Opt**
+troca para o modo **teclado** (as teclas digitam no PC, inclusive setas, Enter, Del, Tab e Esc).
+
+| Modo mouse | No PC |
+|---|---|
+| `;` `.` `,` `/` (ou as setas) | movem o ponteiro (segurando, acelera) |
+| Enter / segurar Enter / Espaço | clique / botão direito / duplo clique |
+| G | segura o botão esquerdo (arrastar); G de novo solta |
+| W / S | rolam |
+| `=` / `-` | zoom de 1x a 8x em volta do ponteiro |
+
+**Opt + I** mostra os controles e **Opt + Q** encerra.
 
 ### Controle (com a janela do Cardputer em foco)
 
@@ -76,6 +97,12 @@ Dados em binário, repassados ao outro lado da sessão:
 - aparelho → PC, uma mensagem por volta: `'I'` w h (u16 LE, só na primeira), faixas
   `'S'` y h modo (0 cru, 1 RLE) n (u16 LE) dados, e `'F'`. RGB565 big-endian; RLE = (repetições u8, pixel u16 BE).
 - PC → aparelho: `'K'` x y estado (tecla na matriz, x = coluna 0 a 13, y = linha 0 a 3) e `'R'` (solta todas).
+
+Com o Cardputer vendo o PC (papel `controla` no aparelho):
+- PC → aparelho: `'J'` + JPEG de 240×135 (até 30 KB). O próximo só vai depois do `'A'`.
+- aparelho → PC: `'A'` (desenhou), `'C'` texto UTF-8, `'V'` tecla do Windows (VK) ctrl alt,
+  `'M'` dx dy (i16 LE, em pixels da tela do Cardputer), `'B'` botão (1 esquerdo, 2 direito) ação
+  (0 solta, 1 aperta, 2 clique, 3 duplo), `'W'` rolagem (i8), `'Z'` zoom (0 a 3).
 
 ## Arquivos
 

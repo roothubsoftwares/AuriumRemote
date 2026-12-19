@@ -169,6 +169,14 @@ bool g_recGrande = false;   // passou do buffer: descarta até o fim
 uint8_t g_recOpcode = 0;    // opcode da mensagem (para continuações)
 bool g_fin = false;         // FIN do quadro atual
 
+// Vendo um PC: o JPEG recebido.
+constexpr size_t QUADRO_MAX = 32 * 1024;
+uint8_t* g_jpg = nullptr;
+size_t g_jpgTam = 0;
+bool g_jpgPronto = false;   // chegou inteiro e falta desenhar
+bool g_jpgDestino = false;  // a mensagem binária atual vai para o g_jpg
+char g_resultado[16] = "";
+
 // Captura da tela.
 uint16_t* g_buf = nullptr;
 uint32_t g_crc[MAX_FAIXAS];
@@ -275,6 +283,8 @@ bool mandarJson(JsonDocument& d) {
 void soltarCaptura() {
     if (g_buf) { free(g_buf); g_buf = nullptr; }
     g_mensagemAberta = false;
+    if (g_jpg) { free(g_jpg); g_jpg = nullptr; }
+    g_jpgPronto = g_jpgDestino = false;
 }
 
 void fecharConexao(const char* motivo) {
@@ -487,18 +497,41 @@ void tratarTexto(const char* s) {
         strlcpy(g_comId, d["com"] | "", sizeof(g_comId));
         strlcpy(g_comNome, d["nome"] | "", sizeof(g_comNome));
         g_pedidoDe[0] = 0;
-        // Por enquanto o M5 só é controlado (o M5 vendo o PC vem depois).
-        if (strcmp(d["papel"] | "", "controlado")) { mandarTexto("{\"t\":\"fim\"}"); return; }
+        if (!strcmp(d["papel"] | "", "controla")) {
+            // Este aparelho vai ver o PC.
+            if (g_estado != Estado::Pedindo) { mandarTexto("{\"t\":\"fim\"}"); return; }
+            g_jpg = (uint8_t*)malloc(QUADRO_MAX);
+            if (!g_jpg) {
+                Serial.println("[remote] sem RAM para o quadro; encerrando");
+                strlcpy(g_resultado, "sem_ram", sizeof(g_resultado));
+                g_estado = Estado::Pronto;
+                mandarTexto("{\"t\":\"fim\"}");
+                return;
+            }
+            g_jpgTam = 0;
+            g_jpgPronto = false;
+            g_resultado[0] = 0;
+            g_estado = Estado::Vendo;
+            Serial.printf("[remote] vendo o PC %s (%s)\n", g_comId, g_comNome);
+            memoria::imprimir("remote vendo");
+            return;
+        }
         iniciarSessao();
     } else if (!strcmp(t, "fim")) {
         Serial.printf("[remote] sessao encerrada (%s)\n", (const char*)(d["motivo"] | ""));
         teclado::soltarRemotas();
+        if (g_estado == Estado::Pedindo) strlcpy(g_resultado, "recusado", sizeof(g_resultado));
         soltarCaptura();
         g_comId[0] = 0;
         g_estado = Estado::Pronto;
+    } else if (!strcmp(t, "recusado")) {
+        Serial.println("[remote] o PC recusou o acesso");
+        strlcpy(g_resultado, "recusado", sizeof(g_resultado));
+        if (g_estado == Estado::Pedindo) g_estado = Estado::Pronto;
     } else if (!strcmp(t, "erro")) {
         const char* m = d["motivo"] | "";
         Serial.printf("[remote] erro do servidor: %s\n", m);
+        if (g_estado == Estado::Pedindo) { strlcpy(g_resultado, m, sizeof(g_resultado)); g_estado = Estado::Pronto; }
         if (!strcmp(m, "id_em_uso")) { novoId(); falhar("ID trocado"); g_proximaTentativa = millis() + 500; }
     }
 }
@@ -513,6 +546,15 @@ void tratarBinario(const uint8_t* p, size_t n) {
 }
 
 void fimDaMensagem() {
+    if (g_jpgDestino) {
+        // 'J' + JPEG inteiro: fica para o app desenhar. Grande demais: descarta e pede outro.
+        g_jpgDestino = false;
+        if (!g_recGrande && g_jpgTam > 1 && g_jpg[0] == 'J') g_jpgPronto = true;
+        else { const uint8_t a = 'A'; Parte p{&a, 1}; mandarQuadro(0x2, true, &p, 1); }
+        g_recTam = 0;
+        g_recGrande = false;
+        return;
+    }
     if (!g_recGrande) {
         if (g_recOpcode == 0x1) {
             g_rec[g_recTam < MAX_RECEBIDA ? g_recTam : MAX_RECEBIDA - 1] = 0;
@@ -547,7 +589,12 @@ void receber() {
                 g_falta = len;
                 g_cabTam = 0;
                 g_cabPreciso = 2;
-                if (g_opcode == 0x1 || g_opcode == 0x2) { g_recOpcode = g_opcode; g_recTam = 0; g_recGrande = false; }
+                if (g_opcode == 0x1 || g_opcode == 0x2) {
+                    g_recOpcode = g_opcode; g_recTam = 0; g_recGrande = false;
+                    // Quadro do PC: direto para o buffer do JPEG (se o anterior já foi desenhado).
+                    g_jpgDestino = g_opcode == 0x2 && g_estado == Estado::Vendo && g_jpg && !g_jpgPronto;
+                    if (g_jpgDestino) g_jpgTam = 0;
+                }
                 if (g_opcode == 0x8) { falhar("servidor fechou"); return; }
                 if (len == 0) {
                     if (g_opcode == 0x9) { Parte p{nullptr, 0}; mandarQuadro(0xA, true, &p, 0); }
@@ -558,7 +605,10 @@ void receber() {
             }
             // Payload.
             if (g_opcode <= 0x2) {
-                if (g_recTam < MAX_RECEBIDA - 1) g_rec[g_recTam++] = b;
+                if (g_jpgDestino && g_recOpcode == 0x2) {
+                    if (g_jpgTam < QUADRO_MAX) g_jpg[g_jpgTam++] = b;
+                    else g_recGrande = true;
+                } else if (g_recTam < MAX_RECEBIDA - 1) g_rec[g_recTam++] = b;
                 else g_recGrande = true;
             }
             if (--g_falta == 0) {
@@ -609,12 +659,54 @@ void responder(bool aceitar) {
 }
 
 void encerrarSessao() {
-    if (g_estado != Estado::EmSessao) return;
+    if (g_estado == Estado::Pedindo) {  // desistiu de esperar o PC
+        g_estado = Estado::Pronto;
+        mandarTexto("{\"t\":\"fim\"}");
+        return;
+    }
+    if (g_estado != Estado::EmSessao && g_estado != Estado::Vendo) return;
     mandarTexto("{\"t\":\"fim\"}");
 }
 
+bool pedir(const char* id9) {
+    if (g_estado != Estado::Pronto || !g_tls || strlen(id9) != 9) return false;
+    JsonDocument d;
+    d["t"] = "pedir";
+    d["para"] = id9;
+    g_resultado[0] = 0;
+    strlcpy(g_comId, id9, sizeof(g_comId));
+    g_comNome[0] = 0;
+    if (!mandarJson(d)) { falhar("falha no envio"); return false; }
+    g_estado = Estado::Pedindo;
+    Serial.printf("[remote] pedindo acesso a %s\n", id9);
+    return true;
+}
+
+const char* resultadoPedido() { return g_resultado; }
+
+bool quadro(const uint8_t*& jpg, size_t& n) {
+    if (g_estado != Estado::Vendo || !g_jpgPronto) return false;
+    jpg = g_jpg + 1;
+    n = g_jpgTam - 1;
+    return true;
+}
+
+void quadroDesenhado() {
+    if (!g_jpgPronto) return;
+    g_jpgPronto = false;
+    const uint8_t a = 'A';
+    Parte p{&a, 1};
+    if (!mandarQuadro(0x2, true, &p, 1)) falhar("falha no envio");
+}
+
+void mandarEntrada(const uint8_t* dados, size_t n) {
+    if (g_estado != Estado::Vendo || !n) return;
+    Parte p{dados, n};
+    if (!mandarQuadro(0x2, true, &p, 1)) falhar("falha no envio");
+}
+
 void atualizar() {
-    const bool querConectado = g_ligado || g_estado == Estado::EmSessao;
+    const bool querConectado = g_ligado || g_estado == Estado::EmSessao || g_estado == Estado::Vendo;
     if (!querConectado) {
         if (g_tls) fecharConexao("app fechado");
         g_estado = Estado::Desligado;
@@ -661,7 +753,7 @@ void definirServidor(const char* hostPorta, bool semTls) {
 
 void imprimirEstado() {
     static const char* const NOMES[] = {"desligado", "sem wi-fi", "conectando", "pronto", "pedido pendente",
-                                        "em sessao", "erro"};
+                                        "em sessao", "pedindo acesso", "vendo um PC", "erro"};
     char f[12];
     idFormatado(f);
     carregarServidor();

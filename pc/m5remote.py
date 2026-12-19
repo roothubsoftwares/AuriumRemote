@@ -5,6 +5,9 @@ No Cardputer, abra o app Aurium Remote: ele mostra o ID e fica esperando. Aqui, 
 ID e clique em Conectar; no Cardputer, aceite o pedido. A janela mostra o Cardputer desenhado
 com a tela dele ao vivo, e o teclado e o mouse do PC apertam as teclas.
 
+Ao contrário: no Cardputer, "Acessar um PC" com o ID deste PC; aqui aparece o pedido, e
+aceito, o Cardputer vê esta tela e controla o mouse e o teclado (faixa vermelha com Encerrar).
+
 Tudo passa pelo servidor intermediário (servidor/, Cloudflare Workers), por wss://.
 
 Uso:
@@ -39,9 +42,13 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
+import ctypes.wintypes as wt
+import hashlib
+import io
+
 import numpy as np
 import websockets
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
 SERVIDOR = "wss://aurium-remote.roothubsoftwares.workers.dev/ws"
 CONFIG = Path(os.environ.get("APPDATA", Path.home())) / "M5Remote" / "config.json"
@@ -163,6 +170,7 @@ class Rede(threading.Thread):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ws = None
         self.tela: np.ndarray | None = None
+        self.compartilhar: "Compartilhamento | None" = None  # este PC sendo visto pelo Cardputer
 
     # chamadas da janela (outra thread)
     def mandar_json(self, obj: dict) -> None:
@@ -198,7 +206,11 @@ class Rede(threading.Thread):
                     espera = 1
                     async for m in ws:
                         if isinstance(m, bytes):
-                            self.binario(m)
+                            c = self.compartilhar
+                            if c is not None:
+                                c.entrada(m)
+                            else:
+                                self.binario(m)
                         else:
                             try:
                                 d = json.loads(m)
@@ -247,6 +259,182 @@ class Rede(threading.Thread):
                 i += 1
             else:
                 break
+
+
+# --------------------------------------------------------------------------------------------
+# Este PC visto pelo Cardputer: tela em JPEG de 240x135 e entradas pelo SendInput
+# --------------------------------------------------------------------------------------------
+
+user32 = ctypes.windll.user32
+ULONG_PTR = ctypes.c_size_t
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                ("dwExtraInfo", ULONG_PTR)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _UNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("u", _UNION)]
+
+
+def _enviar_entradas(*entradas: _INPUT) -> None:
+    arr = (_INPUT * len(entradas))(*entradas)
+    user32.SendInput(len(entradas), arr, ctypes.sizeof(_INPUT))
+
+
+def _tecla(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+    i = _INPUT(type=1)
+    i.u.ki = _KEYBDINPUT(vk, scan, flags, 0, 0)
+    return i
+
+
+def _mouse(flags: int, dados: int = 0) -> _INPUT:
+    i = _INPUT(type=0)
+    i.u.mi = _MOUSEINPUT(0, 0, ctypes.c_uint32(dados).value, flags, 0, 0)
+    return i
+
+
+KEYUP, UNICODE, EXTENDED = 0x2, 0x4, 0x1
+ESTENDIDAS = {0x25, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x2D}
+BOTOES = {1: (0x2, 0x4), 2: (0x8, 0x10)}  # esquerdo, direito: (aperta, solta)
+
+
+class Compartilhamento:
+    """Manda a tela deste PC ao Cardputer e aplica o que vem dele (core/m5remote.h)."""
+
+    W, H = 240, 135
+
+    def __init__(self, rede: Rede):
+        self.rede = rede
+        self.zoom = 0
+        self.liberado = True        # o Cardputer desenhou o último quadro ('A')
+        self.enviado_em = 0.0
+        self.ultimo = b""
+        self.parar = False
+        self.segurando: set[int] = set()
+        self.escala = 1.0           # pixels da tela do M5 por pixel do PC (último quadro)
+        threading.Thread(target=self.laco, daemon=True).start()
+
+    def encerrar(self) -> None:
+        self.parar = True
+        for b in list(self.segurando):  # não deixa botão preso
+            _enviar_entradas(_mouse(BOTOES[b][1]))
+        self.segurando.clear()
+
+    # --- tela --------------------------------------------------------------------------
+    def capturar(self) -> bytes:
+        img = ImageGrab.grab()
+        sw, sh = img.size
+        cur = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(cur))
+        px, py = cur.x, cur.y
+        base = min(self.W / sw, self.H / sh)
+        esc = base * (2 ** self.zoom)
+        rw, rh = min(sw, self.W / esc), min(sh, self.H / esc)
+        x0 = min(max(px - rw / 2, 0), sw - rw)
+        y0 = min(max(py - rh / 2, 0), sh - rh)
+        recorte = img.crop((round(x0), round(y0), round(x0 + rw), round(y0 + rh)))
+        ow, oh = round(rw * esc), round(rh * esc)
+        recorte = recorte.resize((max(1, ow), max(1, oh)), Image.Resampling.LANCZOS)
+        quadro = Image.new("RGB", (self.W, self.H), "black")
+        ox, oy = (self.W - ow) // 2, (self.H - oh) // 2
+        quadro.paste(recorte, (ox, oy))
+        # Ponteiro (a captura do Windows não traz o cursor).
+        mx, my = ox + (px - x0) * esc, oy + (py - y0) * esc
+        seta = [(mx, my), (mx, my + 11), (mx + 3, my + 8), (mx + 6, my + 13), (mx + 8, my + 12), (mx + 5, my + 7), (mx + 9, my + 7)]
+        d = ImageDraw.Draw(quadro)
+        d.polygon(seta, fill="white", outline="black")
+        self.escala = esc
+        for q in (70, 55, 40, 25):
+            buf = io.BytesIO()
+            quadro.save(buf, "JPEG", quality=q, optimize=True)
+            if buf.tell() < 30000:
+                return buf.getvalue()
+        return buf.getvalue()
+
+    def laco(self) -> None:
+        while not self.parar:
+            if not self.liberado and time.time() - self.enviado_em > 3:
+                self.liberado = True  # o 'A' se perdeu
+            if not self.liberado:
+                time.sleep(0.01)
+                continue
+            t0 = time.time()
+            try:
+                jpg = self.capturar()
+            except Exception:
+                time.sleep(0.5)
+                continue
+            h = hashlib.sha1(jpg).digest()
+            if h != self.ultimo:
+                self.ultimo = h
+                self.liberado = False
+                self.enviado_em = time.time()
+                self.rede.mandar_bytes(b"J" + jpg)
+            time.sleep(max(0.0, 0.12 - (time.time() - t0)))  # até ~8 quadros por segundo
+
+    # --- entradas ----------------------------------------------------------------------
+    def entrada(self, m: bytes) -> None:
+        if self.parar or not m:
+            return
+        c = m[0]
+        if c == ord("A"):
+            self.liberado = True
+        elif c == ord("C") and len(m) >= 2:
+            for ch in m[1:].decode("utf-8", "replace"):
+                _enviar_entradas(_tecla(scan=ord(ch), flags=UNICODE), _tecla(scan=ord(ch), flags=UNICODE | KEYUP))
+        elif c == ord("V") and len(m) >= 4:
+            vk, ctrl, alt = m[1], m[2], m[3]
+            ext = EXTENDED if vk in ESTENDIDAS else 0
+            seq = []
+            if ctrl:
+                seq.append(_tecla(0x11))
+            if alt:
+                seq.append(_tecla(0x12))
+            seq += [_tecla(vk, flags=ext), _tecla(vk, flags=ext | KEYUP)]
+            if alt:
+                seq.append(_tecla(0x12, flags=KEYUP))
+            if ctrl:
+                seq.append(_tecla(0x11, flags=KEYUP))
+            _enviar_entradas(*seq)
+        elif c == ord("M") and len(m) >= 5:
+            dx, dy = struct.unpack_from("<hh", m, 1)
+            p = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(p))
+            e = max(self.escala, 1e-3)
+            user32.SetCursorPos(round(p.x + dx / e), round(p.y + dy / e))
+        elif c == ord("B") and len(m) >= 3:
+            b, acao = m[1], m[2]
+            if b not in BOTOES:
+                return
+            down, up = BOTOES[b]
+            if acao == 1:
+                self.segurando.add(b)
+                _enviar_entradas(_mouse(down))
+            elif acao == 0:
+                self.segurando.discard(b)
+                _enviar_entradas(_mouse(up))
+            else:
+                for _ in range(2 if acao == 3 else 1):
+                    _enviar_entradas(_mouse(down), _mouse(up))
+        elif c == ord("W") and len(m) >= 2:
+            n = struct.unpack_from("<b", m, 1)[0]
+            _enviar_entradas(_mouse(0x800, 120 * n))
+        elif c == ord("Z") and len(m) >= 2:
+            self.zoom = max(0, min(3, m[1]))
 
 
 # --------------------------------------------------------------------------------------------
@@ -482,6 +670,7 @@ class Principal:
         self.rede = Rede(url, self.cfg, self.fila)
         self.visor: Visualizador | None = None
         self.sessao_com = ""
+        self.compartilhado: tk.Toplevel | None = None  # aviso "este PC está sendo controlado"
 
         raiz.title("M5Remote")
         raiz.configure(bg="#F4F4F4")
@@ -577,6 +766,36 @@ class Principal:
         self.visor = Visualizador(self.raiz, f"{nome} ({formatar_id(self.sessao_com)})",
                                   self.rede.mandar_bytes, self.fechar_sessao)
 
+    def comecar_compartilhar(self, d: dict) -> None:
+        nome = d.get("nome") or "Cardputer"
+        self.rede.compartilhar = Compartilhamento(self.rede)
+        self.dizer(f"Este PC está sendo controlado por {nome} ({formatar_id(d.get('com', ''))}).", "#B00020")
+        w = self.compartilhado = tk.Toplevel(self.raiz)
+        w.title("M5Remote")
+        w.configure(bg="#B00020")
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        tk.Label(w, text=f"● Controlado por {nome}", bg="#B00020", fg="white", font=("Segoe UI Semibold", 11)).pack(side="left", padx=12, pady=8)
+        tk.Button(w, text="Encerrar", command=self.encerrar_compartilhar, bg="white", fg="#B00020", relief="flat",
+                  font=("Segoe UI Semibold", 10), padx=10, cursor="hand2").pack(side="left", padx=(0, 10), pady=8)
+        w.protocol("WM_DELETE_WINDOW", self.encerrar_compartilhar)
+        w.update_idletasks()
+        w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_width()) // 2}+8")
+
+    def encerrar_compartilhar(self) -> None:
+        self.rede.mandar_json({"t": "fim"})
+        self.parar_compartilhar()
+        self.dizer("Sessão encerrada.")
+
+    def parar_compartilhar(self) -> None:
+        c = self.rede.compartilhar
+        if c is not None:
+            self.rede.compartilhar = None
+            c.encerrar()
+        if self.compartilhado is not None:
+            self.compartilhado.destroy()
+            self.compartilhado = None
+
     def fechar_sessao(self) -> None:
         self.rede.mandar_json({"t": "fim"})
         self.visor = None
@@ -595,6 +814,7 @@ class Principal:
                     if self.visor:
                         self.visor.raiz.destroy()
                         self.visor = None
+                    self.parar_compartilhar()
                 elif tipo == "msg":
                     self.mensagem(resto[0])
         except queue.Empty:
@@ -613,14 +833,24 @@ class Principal:
             if d.get("papel") == "controla":
                 self.abrir_sessao(d)
             else:
-                self.rede.mandar_json({"t": "fim"})
+                self.comecar_compartilhar(d)
         elif t == "recusado":
             self.dizer(f"O aparelho {formatar_id(d.get('por', ''))} recusou o acesso.", "#B00020")
         elif t == "pedido":
-            # O Cardputer acessando este PC ainda não existe: recusa e avisa.
-            self.rede.mandar_json({"t": "resposta", "de": d.get("de", ""), "aceito": False})
-            self.dizer(f"{d.get('nome') or 'Um aparelho'} pediu para acessar este PC (ainda não suportado; recusado).")
+            de, nome = d.get("de", ""), d.get("nome") or "Um aparelho"
+            self.raiz.deiconify()
+            self.raiz.lift()
+            self.raiz.attributes("-topmost", True)
+            sim = messagebox.askyesno(
+                "M5Remote: pedido de acesso",
+                f"{nome} (ID {formatar_id(de)}) quer ver a tela deste PC e controlar o mouse e o teclado.\n\n"
+                "Aceite só se for você ou alguém de confiança. Aceitar?",
+                icon="warning", default="no", parent=self.raiz)
+            self.raiz.attributes("-topmost", False)
+            self.rede.mandar_json({"t": "resposta", "de": de, "aceito": bool(sim)})
+            self.dizer(f"Pedido de {nome} {'aceito' if sim else 'recusado'}.")
         elif t == "fim":
+            self.parar_compartilhar()
             if self.visor:
                 self.visor.raiz.destroy()
                 self.visor = None
