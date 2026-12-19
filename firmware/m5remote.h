@@ -1,9 +1,9 @@
 #pragma once
-// Espelho da tela pela Wi-Fi (ferramenta de desenvolvimento, estilo TeamViewer).
+// M5Remote: espelho da tela e controle pela Wi-Fi (ferramenta de desenvolvimento, estilo TeamViewer).
 //
 // ATENÇÃO: sem senha nem criptografia. Qualquer um na mesma rede vê a tela. Existe só para
 // acelerar o desenvolvimento; tem de sair (ou ganhar autenticação) antes de uma versão pública.
-// Liga com -DAURIUM_ESPELHO=1 no platformio.ini e pelo comando "espelho on|off" na serial.
+// Liga com -DAURIUM_M5REMOTE=1 no platformio.ini e pelo comando "m5remote on|off" na serial.
 //
 // Como funciona (sem framebuffer, seção 6): a tela devolve os pixels pela SPI. A cada volta
 // do loop o serviço lê 2 faixas de 8 linhas (3,8 KB, o mesmo buffer de sempre), compara o
@@ -18,7 +18,7 @@
 //     PC -> aparelho (controle remoto): 'K' x y estado  aperta (1) ou solta (0) a tecla na
 //       posição da matriz (x = coluna 0 a 13, y = linha 0 a 3); 'R' solta todas.
 
-namespace espelho {
+namespace m5remote {
 
 void ligar(bool sim);
 bool ligado();
@@ -29,4 +29,4 @@ void atualizar();
 
 void imprimirEstado();
 
-}  // namespace espelho
+}  // namespace m5remote

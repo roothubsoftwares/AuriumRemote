@@ -1,13 +1,13 @@
-"""Espelho da tela do Cardputer pela Wi-Fi (ferramenta de desenvolvimento do Aurium OS).
+"""M5Remote: espelho da tela e controle do Cardputer pela Wi-Fi (ferramenta de desenvolvimento do Aurium OS).
 
 Mostra o Cardputer desenhado (cardputer.png) com a tela de verdade dentro, ao vivo.
-O aparelho precisa estar na mesma rede Wi-Fi que o PC e com o espelho ligado
-(firmware com -DAURIUM_ESPELHO=1, ou "espelho on" no shell da serial).
+O aparelho precisa estar na mesma rede Wi-Fi que o PC e com o M5Remote ligado
+(firmware com -DAURIUM_M5REMOTE=1, ou "m5remote on" no shell da serial).
 
 Uso:
-    python espelho.py                 acha o aparelho sozinho (anúncio UDP na porta 5150)
-    python espelho.py 192.168.0.42    conecta direto no IP (se o firewall barrar o anúncio)
-    python espelho.py --escala 2.5    tamanho fixo (1 = a imagem no tamanho original)
+    python m5remote.py                 acha o aparelho sozinho (anúncio UDP na porta 5150)
+    python m5remote.py 192.168.0.42    conecta direto no IP (se o firewall barrar o anúncio)
+    python m5remote.py --escala 2.5    tamanho fixo (1 = a imagem no tamanho original)
 
 Controle (a janela precisa estar em foco):
     - o teclado do PC digita no Cardputer (letras, números, símbolos, Enter, Backspace, Tab, Espaço);
@@ -233,7 +233,7 @@ class Janela:
         self.conectado_em = ""
         self.fps = 0.0
 
-        raiz.title("Aurium - espelho do Cardputer")
+        raiz.title("M5Remote - Cardputer")
         raiz.configure(bg=FUNDO)
         self.canvas = tk.Canvas(raiz, bg=FUNDO, highlightthickness=0)
         self.canvas.pack()
@@ -443,7 +443,7 @@ class Janela:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Espelho da tela do Cardputer (Aurium OS) pela Wi-Fi")
+    ap = argparse.ArgumentParser(description="M5Remote: espelho da tela e controle do Cardputer (Aurium OS) pela Wi-Fi")
     ap.add_argument("ip", nargs="?", help="IP do Cardputer (sem ele, acha pelo anúncio UDP)")
     ap.add_argument("--escala", type=float, help="tamanho da imagem (1 = original)")
     a = ap.parse_args()

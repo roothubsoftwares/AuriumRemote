@@ -10,16 +10,16 @@ dentro, ao vivo, e o teclado e o mouse do PC apertam as teclas do aparelho.
 
 ## Como usar
 
-1. Grave o firmware do Aurium com `-DAURIUM_ESPELHO=1` (ou digite `espelho on` no shell da serial).
+1. Grave o firmware do Aurium com `-DAURIUM_M5REMOTE=1` (ou digite `m5remote on` no shell da serial).
 2. Deixe o Cardputer e o PC na mesma rede Wi-Fi.
 3. No PC (Windows, Python 3 com `pip install pillow numpy`):
 
    ```powershell
-   python pc\espelho.py              # acha o aparelho sozinho (anúncio UDP)
-   python pc\espelho.py 10.0.0.22    # direto pelo IP, se o firewall barrar o anúncio
+   python pc\m5remote.py              # acha o aparelho sozinho (anúncio UDP)
+   python pc\m5remote.py 10.0.0.22    # direto pelo IP, se o firewall barrar o anúncio
    ```
 
-   O comando `espelho` na serial do Cardputer mostra o IP e o estado.
+   O comando `m5remote` na serial do Cardputer mostra o IP e o estado.
 
 ### Controle (com a janela em foco)
 
@@ -40,7 +40,7 @@ dentro, ao vivo, e o teclado e o mouse do PC apertam as teclas do aparelho.
 
 ## Como funciona
 
-**No Cardputer** (`firmware/espelho.cpp`): o aparelho não tem framebuffer (falta RAM), mas o
+**No Cardputer** (`firmware/m5remote.cpp`): o aparelho não tem framebuffer (falta RAM), mas o
 ST7789 devolve os pixels pela SPI. A cada volta do loop o serviço lê 2 faixas de 8 linhas
 (3,8 KB de RAM, só enquanto o PC está conectado), compara o CRC com o da leitura anterior e
 manda só as faixas que mudaram. Tela parada não gasta rede. No máximo ~12 voltas pela tela por
@@ -51,7 +51,7 @@ As teclas do PC entram na **matriz do teclado** como se fossem apertadas no apar
 funcionam iguais. Uma tecla apertada e solta antes de uma varredura ainda é vista uma vez. Se o
 PC desconectar, todas as teclas são soltas.
 
-**No PC** (`pc/espelho.py`): Tkinter + Pillow. Desenha `cardputer.png` e põe a tela recebida no
+**No PC** (`pc/m5remote.py`): Tkinter + Pillow. Desenha `cardputer.png` e põe a tela recebida no
 retângulo preto (x 188, y 27, 237×133 na imagem original). O tamanho inicial é calculado pelas
 polegadas reais do monitor, para a tela ficar com ~2" de diagonal.
 
@@ -71,7 +71,7 @@ polegadas reais do monitor, para a tela ficar com ~2" de diagonal.
 
 | Arquivo | O que é |
 |---|---|
-| `pc/espelho.py` | programa do PC |
+| `pc/m5remote.py` | programa do PC |
 | `pc/cardputer.png` | desenho do Cardputer (763×487) |
-| `firmware/espelho.h`, `firmware/espelho.cpp` | serviço do firmware (no Aurium: `firmware/src/core/`) |
-| `firmware/integracao-aurium.diff` | o que muda no resto do Aurium: `teclado::remota` / `soltarRemotas`, a chamada em `sistema::tick()`, o comando `espelho` do shell e a opção `AURIUM_ESPELHO` |
+| `firmware/m5remote.h`, `firmware/m5remote.cpp` | serviço do firmware (no Aurium: `firmware/src/core/`) |
+| `firmware/integracao-aurium.diff` | o que muda no resto do Aurium: `teclado::remota` / `soltarRemotas`, a chamada em `sistema::tick()`, o comando `m5remote` do shell e a opção `AURIUM_M5REMOTE` |

@@ -1,4 +1,4 @@
-#include "espelho.h"
+#include "m5remote.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -10,11 +10,11 @@
 #include "memoria.h"
 #include "wifi.h"
 
-#ifndef AURIUM_ESPELHO
-#define AURIUM_ESPELHO 0
+#ifndef AURIUM_M5REMOTE
+#define AURIUM_M5REMOTE 0
 #endif
 
-namespace espelho {
+namespace m5remote {
 
 namespace {
 
@@ -26,7 +26,7 @@ constexpr int FAIXAS_POR_TICK = 2;      // ~7 ms por volta do loop
 constexpr uint32_t ANUNCIO_MS = 2000;
 constexpr uint32_t VOLTA_MIN_MS = 80;   // no máximo ~12 voltas pela tela por segundo
 
-bool g_ligado = AURIUM_ESPELHO;
+bool g_ligado = AURIUM_M5REMOTE;
 bool g_servidorAberto = false;
 WiFiServer g_servidor(PORTA_TCP);
 WiFiClient g_cliente;
@@ -49,8 +49,8 @@ void soltarCliente() {
     g_cmdTam = 0;
     if (g_cliente) g_cliente.stop();
     if (g_buf) { free(g_buf); g_buf = nullptr; }
-    Serial.println("[espelho] cliente desconectou");
-    memoria::imprimir("espelho fim");
+    Serial.println("[m5remote] cliente desconectou");
+    memoria::imprimir("m5remote fim");
 }
 
 void fecharServidor() {
@@ -80,12 +80,12 @@ void aceitarCliente() {
     WiFiClient novo = g_servidor.available();
     if (!novo) return;
     if (g_cliente && g_cliente.connected()) {  // um por vez: o novo toma o lugar
-        Serial.println("[espelho] outro cliente chegou; trocando");
+        Serial.println("[m5remote] outro cliente chegou; trocando");
         g_cliente.stop();
     }
     if (!g_buf) g_buf = (uint16_t*)malloc(240 * FAIXA * 2);
     if (!g_buf) {
-        Serial.println("[espelho] sem RAM para a faixa; recusando");
+        Serial.println("[m5remote] sem RAM para a faixa; recusando");
         novo.stop();
         return;
     }
@@ -102,8 +102,8 @@ void aceitarCliente() {
     g_proxima = 0;
     g_mudouNaVolta = true;
     g_inicioVolta = millis();
-    Serial.printf("[espelho] cliente conectado: %s\n", g_cliente.remoteIP().toString().c_str());
-    memoria::imprimir("espelho");
+    Serial.printf("[m5remote] cliente conectado: %s\n", g_cliente.remoteIP().toString().c_str());
+    memoria::imprimir("m5remote");
 }
 
 void anunciar() {
@@ -177,7 +177,7 @@ void transmitir() {
 void ligar(bool sim) {
     g_ligado = sim;
     if (!sim) fecharServidor();
-    Serial.printf("[espelho] %s\n", sim ? "ligado" : "desligado");
+    Serial.printf("[m5remote] %s\n", sim ? "ligado" : "desligado");
 }
 
 bool ligado() { return g_ligado; }
@@ -193,7 +193,7 @@ void atualizar() {
         g_servidor.begin();
         g_udp.begin(PORTA_UDP);
         g_servidorAberto = true;
-        Serial.printf("[espelho] aguardando o PC em %s:%u (SEM SENHA: so para desenvolvimento)\n",
+        Serial.printf("[m5remote] aguardando o PC em %s:%u (SEM SENHA: so para desenvolvimento)\n",
                       WiFi.localIP().toString().c_str(), PORTA_TCP);
     }
     anunciar();
@@ -205,11 +205,11 @@ void atualizar() {
 }
 
 void imprimirEstado() {
-    Serial.printf("espelho: %s", g_ligado ? "ligado" : "desligado");
+    Serial.printf("m5remote: %s", g_ligado ? "ligado" : "desligado");
     if (g_servidorAberto) Serial.printf(", %s:%u", WiFi.localIP().toString().c_str(), PORTA_TCP);
     else if (g_ligado) Serial.print(", esperando o Wi-Fi conectar");
     if (clienteConectado()) Serial.printf(", cliente %s, %u quadros", g_cliente.remoteIP().toString().c_str(), (unsigned)g_quadros);
     Serial.println();
 }
 
-}  // namespace espelho
+}  // namespace m5remote
