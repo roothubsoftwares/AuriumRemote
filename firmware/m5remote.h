@@ -4,7 +4,7 @@
 // Cada instalação tem um ID de 9 dígitos (e um segredo que prende o ID ao aparelho), na
 // NVS. Com o app Aurium Remote aberto, o aparelho se conecta ao servidor intermediário
 // (Cloudflare Workers, wss://, só a raiz de confiança gravada aqui) e fica esperando. Um
-// PC com o M5Remote digita o ID, a pessoa aceita no pop-up, e o PC passa a ver a tela e
+// PC com o programa Aurium Remote digita o ID, a pessoa aceita no pop-up, e o PC passa a ver a tela e
 // apertar as teclas. Sem o "Aceitar", ninguém entra.
 //
 // Tela: lida pela SPI (sem framebuffer, seção 6), 2 faixas de 8 linhas por volta do loop;
@@ -75,6 +75,15 @@ bool quadro(const uint8_t*& jpg, size_t& n);
 void quadroDesenhado();
 // Estado::Vendo: manda uma entrada (teclas, mouse) ao PC.
 void mandarEntrada(const uint8_t* p, size_t n);
+
+// PCs que já se conectaram (nos dois sentidos), o mais recente primeiro.
+constexpr int MAX_RECENTES = 5;
+struct Recente {
+    char id[10];
+    char nome[33];
+};
+int recentes(Recente* out, int max);
+void esquecerPc(const char* id);
 
 // Chamado pelo sistema::tick().
 void atualizar();

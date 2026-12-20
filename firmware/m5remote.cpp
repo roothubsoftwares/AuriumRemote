@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WiFiUDP.h>
 #include "mbedtls/base64.h"
 #include "rom/crc.h"
 #include "../hal/hal.h"
@@ -18,7 +19,7 @@ namespace m5remote {
 namespace {
 
 // --- Servidor --------------------------------------------------------------------------
-// Cloudflare Workers (servidor/ no repositório M5Remote).
+// Cloudflare Workers (servidor/ no repositório do Aurium Remote (roothubsoftwares/AuriumRemote)).
 constexpr const char* SERVIDOR_PADRAO = "aurium-remote.roothubsoftwares.workers.dev";
 // Outro servidor (teste com o "wrangler dev" no PC, ou o domínio próprio no futuro):
 // "remote servidor <host[:porta]> [ws]" na serial, guardado na NVS ("ws" = sem TLS).
@@ -38,6 +39,35 @@ void carregarServidor() {
     if (!h.length()) { g_porta = 443; g_semTls = false; }
 }
 constexpr const char* CAMINHO = "/ws";
+
+// --- PCs recentes (NVS "remote", chave "pcs": "id\tnome\n", o mais novo primeiro) ---------
+void lembrarPc(const char* id, const char* nome) {
+    if (strlen(id) != 9) return;
+    Preferences p;
+    p.begin("remote", false);
+    String antes = p.isKey("pcs") ? p.getString("pcs") : String();
+    String novo = String(id) + "\t" + String(nome).substring(0, 32) + "\n";
+    int n = 1, i = 0;
+    while (i < (int)antes.length() && n < MAX_RECENTES) {
+        int fim = antes.indexOf('\n', i);
+        if (fim < 0) break;
+        String linha = antes.substring(i, fim + 1);
+        if (!linha.startsWith(String(id) + "\t")) { novo += linha; n++; }
+        i = fim + 1;
+    }
+    p.putString("pcs", novo);
+    p.end();
+}
+
+// --- Aviso na rede local ----------------------------------------------------------------
+// Com o app aberto e conectado ao servidor, o aparelho manda a cada 2 s, por broadcast UDP na
+// rede do Wi-Fi, o ID e o nome dele, para o PC da mesma rede oferecer a conexão. É só envio:
+// o aparelho não abre porta nenhuma (6.1), e o acesso continua passando pelo servidor e pelo
+// pop-up de Decisão.
+constexpr uint16_t PORTA_AVISO = 41930;
+constexpr uint32_t AVISO_MS = 2000;
+WiFiUDP g_udp;
+uint32_t g_avisoEm = 0;
 
 // Raízes em que o aparelho confia para o servidor (a Cloudflare usa a Google Trust
 // Services e a Let's Encrypt). Só estas: um servidor com outro certificado é recusado.
@@ -497,6 +527,8 @@ void tratarTexto(const char* s) {
         strlcpy(g_comId, d["com"] | "", sizeof(g_comId));
         strlcpy(g_comNome, d["nome"] | "", sizeof(g_comNome));
         g_pedidoDe[0] = 0;
+        // PC que se conectou (nos dois sentidos) entra na lista de recentes do app.
+        if (!strcmp(d["tipo"] | "", "pc")) lembrarPc(g_comId, g_comNome);
         if (!strcmp(d["papel"] | "", "controla")) {
             // Este aparelho vai ver o PC.
             if (g_estado != Estado::Pedindo) { mandarTexto("{\"t\":\"fim\"}"); return; }
@@ -705,6 +737,53 @@ void mandarEntrada(const uint8_t* dados, size_t n) {
     if (!mandarQuadro(0x2, true, &p, 1)) falhar("falha no envio");
 }
 
+static void avisarNaRede() {
+    if (g_estado != Estado::Pronto || millis() - g_avisoEm < AVISO_MS) return;
+    g_avisoEm = millis();
+    const IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask();
+    IPAddress bc;
+    for (int i = 0; i < 4; i++) bc[i] = ip[i] | (uint8_t)~mask[i];
+    JsonDocument d;
+    d["aurium_remote"] = 1;
+    d["id"] = g_id;
+    d["nome"] = config::aparelho().nome;
+    char buf[96];
+    const size_t n = serializeJson(d, buf, sizeof(buf));
+    if (g_udp.beginPacket(bc, PORTA_AVISO)) {
+        g_udp.write((const uint8_t*)buf, n);
+        g_udp.endPacket();
+    }
+}
+
+int recentes(Recente* out, int max) {
+    Preferences p;
+    p.begin("remote", true);
+    String s = p.isKey("pcs") ? p.getString("pcs") : String();
+    p.end();
+    int n = 0, i = 0;
+    while (n < max && i < (int)s.length()) {
+        int tab = s.indexOf('\t', i), fim = s.indexOf('\n', i);
+        if (tab < 0 || fim < 0 || tab > fim) break;
+        strlcpy(out[n].id, s.substring(i, tab).c_str(), sizeof(out[n].id));
+        strlcpy(out[n].nome, s.substring(tab + 1, fim).c_str(), sizeof(out[n].nome));
+        if (strlen(out[n].id) == 9) n++;
+        i = fim + 1;
+    }
+    return n;
+}
+
+void esquecerPc(const char* id) {
+    Recente r[MAX_RECENTES];
+    const int n = recentes(r, MAX_RECENTES);
+    String novo;
+    for (int i = 0; i < n; i++)
+        if (strcmp(r[i].id, id)) novo += String(r[i].id) + "\t" + r[i].nome + "\n";
+    Preferences p;
+    p.begin("remote", false);
+    p.putString("pcs", novo);
+    p.end();
+}
+
 void atualizar() {
     const bool querConectado = g_ligado || g_estado == Estado::EmSessao || g_estado == Estado::Vendo;
     if (!querConectado) {
@@ -728,6 +807,7 @@ void atualizar() {
     if (g_estado == Estado::EmSessao && g_buf) transmitir();
     if (!g_tls) return;
     if (!g_mensagemAberta && millis() - g_ultimoEnvio > PING_MS) mandarTexto("ping");
+    if (g_ligado) avisarNaRede();
 }
 
 void definirServidor(const char* hostPorta, bool semTls) {

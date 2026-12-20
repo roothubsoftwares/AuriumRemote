@@ -1,4 +1,6 @@
-# M5Remote
+# Aurium Remote
+
+(Antes chamado M5Remote.)
 
 Acesso remoto ao **M5Stack Cardputer** (Aurium OS) pela internet, no estilo do AnyDesk. Cada
 instalação (o Cardputer com o Aurium e este programa no Windows) tem um **ID de 9 dígitos**.
@@ -19,19 +21,19 @@ aceite no PC, vê a tela dele e controla o mouse e o teclado.
 2. No PC (Windows, Python 3 com `pip install pillow numpy websockets`):
 
    ```powershell
-   python pc\m5remote.py
+   python pc\aurium_remote.py
    ```
 
 3. Digite o ID do Cardputer e clique em **Conectar** (ou clique num cartão de "Recentes").
 4. No Cardputer, aceite o pedido (**Sim**). Fechar a janela do Cardputer no PC encerra a sessão.
 
-O ID do PC e as conexões recentes ficam em `%APPDATA%\M5Remote\config.json`.
+O ID do PC e as conexões recentes ficam em `%APPDATA%\Aurium Remote\config.json`.
 
 ### O Cardputer acessando o PC
 
-1. Deixe o `m5remote.py` aberto no PC.
+1. Deixe o `aurium_remote.py` aberto no PC.
 2. No Cardputer, no Aurium Remote, Enter em **Acessar um PC** e digite o ID do PC (os números
-   grandes da janela do M5Remote).
+   grandes da janela do Aurium Remote).
 3. No PC, aceite o pedido. Enquanto durar, uma faixa vermelha "Controlado por…" fica no alto da
    tela, com **Encerrar**.
 
@@ -108,6 +110,6 @@ Com o Cardputer vendo o PC (papel `controla` no aparelho):
 
 | Arquivo | O que é |
 |---|---|
-| `pc/m5remote.py`, `pc/cardputer.png` | programa do PC e desenho do Cardputer (763×487) |
+| `pc/aurium_remote.py`, `pc/cardputer.png` | programa do PC e desenho do Cardputer (763×487) |
 | `servidor/` | Worker + Durable Object (`src/index.js`, `wrangler.toml`) |
 | `firmware/` | cópia do lado do Cardputer (`m5remote.*` e o app `app_remote.*`) |

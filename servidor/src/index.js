@@ -1,6 +1,6 @@
 // Aurium Remote: servidor intermediário (Cloudflare Workers + Durable Object).
 //
-// Cada aparelho (Cardputer com o Aurium ou PC com o M5Remote) abre um WebSocket em /ws e
+// Cada aparelho (Cardputer com o Aurium ou PC com o Aurium Remote) abre um WebSocket em /ws e
 // se registra pelo ID de 9 dígitos. Quem digita um ID pede a conexão; o outro lado aceita
 // ou recusa. Aceito, o servidor só repassa as mensagens binárias de um para o outro, sem
 // guardar nada. Um só Durable Object ("central") atende todos: basta para o uso de agora.

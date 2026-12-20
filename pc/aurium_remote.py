@@ -1,4 +1,4 @@
-"""M5Remote: acesso ao Cardputer (Aurium OS) pela internet, estilo AnyDesk.
+"""Aurium Remote: acesso ao Cardputer (Aurium OS) pela internet, estilo AnyDesk.
 
 Cada instalação (o Cardputer com o Aurium, este programa no Windows) tem um ID de 9 dígitos.
 No Cardputer, abra o app Aurium Remote: ele mostra o ID e fica esperando. Aqui, digite esse
@@ -11,8 +11,8 @@ aceito, o Cardputer vê esta tela e controla o mouse e o teclado (faixa vermelha
 Tudo passa pelo servidor intermediário (servidor/, Cloudflare Workers), por wss://.
 
 Uso:
-    python m5remote.py                       abre a janela principal
-    python m5remote.py --servidor URL        outro servidor (ex.: ws://127.0.0.1:8787/ws para testes)
+    python aurium_remote.py                       abre a janela principal
+    python aurium_remote.py --servidor URL        outro servidor (ex.: ws://127.0.0.1:8787/ws para testes)
 
 Controle (com a janela do Cardputer em foco):
     - o teclado do PC digita no Cardputer (letras, números, símbolos, Enter, Backspace, Tab, Espaço);
@@ -34,6 +34,8 @@ import json
 import os
 import queue
 import secrets
+import socket
+import subprocess
 import struct
 import sys
 import threading
@@ -51,7 +53,9 @@ import websockets
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
 SERVIDOR = "wss://aurium-remote.roothubsoftwares.workers.dev/ws"
-CONFIG = Path(os.environ.get("APPDATA", Path.home())) / "M5Remote" / "config.json"
+_APPDATA = Path(os.environ.get("APPDATA", Path.home()))
+CONFIG = _APPDATA / "Aurium Remote" / "config.json"
+CONFIG_ANTIGA = _APPDATA / "M5Remote" / "config.json"  # nome antigo do programa
 AZUL = "#008EB5"
 
 AQUI = Path(__file__).resolve().parent
@@ -142,6 +146,15 @@ def formatar_id(i: str) -> str:
 # --------------------------------------------------------------------------------------------
 
 def carregar_config() -> dict:
+    if not CONFIG.exists() and CONFIG_ANTIGA.exists():
+        # Leva o ID e as conexões recentes da pasta antiga (M5Remote) para a nova.
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_bytes(CONFIG_ANTIGA.read_bytes())
+        try:
+            CONFIG_ANTIGA.unlink()
+            CONFIG_ANTIGA.parent.rmdir()
+        except OSError:
+            pass
     try:
         c = json.loads(CONFIG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -312,14 +325,75 @@ ESTENDIDAS = {0x25, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x2D}
 BOTOES = {1: (0x2, 0x4), 2: (0x8, 0x10)}  # esquerdo, direito: (aperta, solta)
 
 
+class _DEVMODEW(ctypes.Structure):
+    _fields_ = [("dmDeviceName", wt.WCHAR * 32), ("dmSpecVersion", wt.WORD), ("dmDriverVersion", wt.WORD),
+                ("dmSize", wt.WORD), ("dmDriverExtra", wt.WORD), ("dmFields", wt.DWORD),
+                ("dmPositionX", wt.LONG), ("dmPositionY", wt.LONG), ("dmDisplayOrientation", wt.DWORD),
+                ("dmDisplayFixedOutput", wt.DWORD), ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short),
+                ("dmYResolution", ctypes.c_short), ("dmTTOption", ctypes.c_short), ("dmCollate", ctypes.c_short),
+                ("dmFormName", wt.WCHAR * 32), ("dmLogPixels", wt.WORD), ("dmBitsPerPel", wt.DWORD),
+                ("dmPelsWidth", wt.DWORD), ("dmPelsHeight", wt.DWORD), ("dmDisplayFlags", wt.DWORD),
+                ("dmDisplayFrequency", wt.DWORD), ("dmICMMethod", wt.DWORD), ("dmICMIntent", wt.DWORD),
+                ("dmMediaType", wt.DWORD), ("dmDitherType", wt.DWORD), ("dmReserved1", wt.DWORD),
+                ("dmReserved2", wt.DWORD), ("dmPanningWidth", wt.DWORD), ("dmPanningHeight", wt.DWORD)]
+
+
+def _modo(i: int) -> _DEVMODEW | None:
+    dm = _DEVMODEW()
+    dm.dmSize = ctypes.sizeof(_DEVMODEW)
+    return dm if user32.EnumDisplaySettingsW(None, ctypes.c_uint32(i).value, ctypes.byref(dm)) else None
+
+
+def escolher_resolucao() -> _DEVMODEW | None:
+    """O modo de vídeo para o Cardputer ver este PC: 16:9 como a tela dele (240x135), perto
+    de 1280x720; sem nenhum 16:9, perto de 1280x800. Só se for menor que o de agora."""
+    atual = _modo(-1)  # ENUM_CURRENT_SETTINGS
+    if atual is None:
+        return None
+    modos, i = [], 0
+    while (m := _modo(i)) is not None:
+        i += 1
+        if m.dmBitsPerPel == atual.dmBitsPerPel and m.dmPelsWidth < atual.dmPelsWidth and m.dmPelsWidth >= 1024:
+            modos.append(m)
+    def nota(m: _DEVMODEW, w: int, h: int):
+        return (abs(m.dmPelsWidth - w), m.dmDisplayFrequency != atual.dmDisplayFrequency, -m.dmDisplayFrequency)
+    for w, h in ((1280, 720), (1280, 800)):
+        ok = [m for m in modos if m.dmPelsWidth * h == m.dmPelsHeight * w]
+        if ok:
+            return min(ok, key=lambda m: nota(m, w, h))
+    return None
+
+
+def trocar_resolucao(dm: _DEVMODEW) -> bool:
+    dm.dmFields = 0x40000 | 0x80000 | 0x100000 | 0x400000  # bits, largura, altura, frequência
+    # CDS_FULLSCREEN: troca só enquanto este programa estiver aberto. Se ele fechar ou cair,
+    # o Windows volta sozinho para a resolução de antes.
+    return user32.ChangeDisplaySettingsW(ctypes.byref(dm), 4) == 0
+
+
+def voltar_resolucao() -> None:
+    user32.ChangeDisplaySettingsW(None, 0)
+
+
 class Compartilhamento:
     """Manda a tela deste PC ao Cardputer e aplica o que vem dele (core/m5remote.h)."""
 
     W, H = 240, 135
 
-    def __init__(self, rede: Rede):
+    ESPERA_MAX = 60  # segundos sem nada do Cardputer: encerra e devolve a tela do PC
+    MANTER = 5       # manda um quadro pelo menos a cada 5 s, para o Cardputer responder
+
+    def __init__(self, rede: Rede, ao_esgotar):
         self.rede = rede
-        self.zoom = 0
+        self.ao_esgotar = ao_esgotar
+        self.zoom = 2               # 4x, com o ponteiro no meio (o Cardputer começa igual)
+        self.visto_em = time.time() # última mensagem do Cardputer
+        self.resolucao_trocada = False
+        dm = escolher_resolucao()
+        if dm is not None and trocar_resolucao(dm):
+            self.resolucao_trocada = True
+            time.sleep(1.0)  # o monitor leva um tempo para trocar
+        self.resolucao = f"{dm.dmPelsWidth}x{dm.dmPelsHeight}" if self.resolucao_trocada else ""
         self.liberado = True        # o Cardputer desenhou o último quadro ('A')
         self.enviado_em = 0.0
         self.ultimo = b""
@@ -329,6 +403,9 @@ class Compartilhamento:
         threading.Thread(target=self.laco, daemon=True).start()
 
     def encerrar(self) -> None:
+        if self.resolucao_trocada:
+            self.resolucao_trocada = False
+            voltar_resolucao()
         self.parar = True
         for b in list(self.segurando):  # não deixa botão preso
             _enviar_entradas(_mouse(BOTOES[b][1]))
@@ -343,9 +420,13 @@ class Compartilhamento:
         px, py = cur.x, cur.y
         base = min(self.W / sw, self.H / sh)
         esc = base * (2 ** self.zoom)
-        rw, rh = min(sw, self.W / esc), min(sh, self.H / esc)
-        x0 = min(max(px - rw / 2, 0), sw - rw)
-        y0 = min(max(py - rh / 2, 0), sh - rh)
+        if self.zoom == 0:  # a tela inteira
+            rw, rh = min(sw, self.W / esc), min(sh, self.H / esc)
+            x0 = min(max(px - rw / 2, 0), sw - rw)
+            y0 = min(max(py - rh / 2, 0), sh - rh)
+        else:  # o ponteiro fica no meio e a tela anda por trás (fora dela, preto)
+            rw, rh = self.W / esc, self.H / esc
+            x0, y0 = px - rw / 2, py - rh / 2
         recorte = img.crop((round(x0), round(y0), round(x0 + rw), round(y0 + rh)))
         ow, oh = round(rw * esc), round(rh * esc)
         recorte = recorte.resize((max(1, ow), max(1, oh)), Image.Resampling.LANCZOS)
@@ -378,8 +459,11 @@ class Compartilhamento:
             except Exception:
                 time.sleep(0.5)
                 continue
+            if time.time() - self.visto_em > self.ESPERA_MAX:
+                self.ao_esgotar()
+                return
             h = hashlib.sha1(jpg).digest()
-            if h != self.ultimo:
+            if h != self.ultimo or time.time() - self.enviado_em > self.MANTER:
                 self.ultimo = h
                 self.liberado = False
                 self.enviado_em = time.time()
@@ -390,6 +474,7 @@ class Compartilhamento:
     def entrada(self, m: bytes) -> None:
         if self.parar or not m:
             return
+        self.visto_em = time.time()
         c = m[0]
         if c == ord("A"):
             self.liberado = True
@@ -455,7 +540,7 @@ class Visualizador:
         self.conectado_em = ""
         self.fps = 0.0
 
-        raiz.title(f"M5Remote - {titulo}")
+        raiz.title(f"Aurium Remote - {titulo}")
         raiz.configure(bg=FUNDO)
         self.canvas = tk.Canvas(raiz, bg=FUNDO, highlightthickness=0)
         self.canvas.pack()
@@ -662,6 +747,109 @@ MOTIVOS = {
 }
 
 
+# --- Cardputers na mesma rede ---------------------------------------------------------------
+PORTA_AVISO = 41930  # o Cardputer manda o ID por broadcast UDP com o app aberto (core/m5remote.cpp)
+
+
+def ouvir_vizinhos(fila: queue.Queue) -> None:
+    """Escuta os avisos dos Cardputers da mesma rede e manda ("vizinho", id, nome) à fila."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", PORTA_AVISO))
+    except OSError:
+        return  # a porta está ocupada (outro Aurium Remote aberto): fica sem a lista
+    while True:
+        try:
+            dados, _ = s.recvfrom(512)
+            d = json.loads(dados.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        ident, nome = str(d.get("id", "")), str(d.get("nome", ""))[:32]
+        if d.get("aurium_remote") == 1 and len(ident) == 9 and ident.isdigit():
+            fila.put(("vizinho", ident, nome))
+
+
+# --- Cardputer no cabo USB, parado no modo de gravar firmware -------------------------------
+VID_ESPRESSIF = 0x303A
+
+
+def _esptool(porta: str, depois: str) -> bool:
+    """Fala com o carregador da ROM sem resetar antes. True = respondeu (modo de gravar)."""
+    try:
+        r = subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32s3", "--port", porta,
+                            "--before", "no_reset", "--after", depois, "chip_id"],
+                           capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _responde_shell(porta: str) -> bool | None:
+    """O Aurium está rodando e respondeu ao "ver"? None = a porta está ocupada."""
+    import serial
+    sp = serial.Serial()
+    sp.port, sp.baudrate, sp.timeout = porta, 115200, 0.2
+    sp.dtr = sp.rts = False  # não reseta o aparelho ao abrir
+    try:
+        sp.open()
+    except (serial.SerialException, OSError):
+        return None
+    try:
+        sp.reset_input_buffer()
+        sp.write(b"\r\nver\r\n")
+        fim = time.time() + 1.5
+        while time.time() < fim:
+            if sp.read(256):
+                return True
+        return False
+    finally:
+        sp.close()
+
+
+def vigiar_usb(fila: queue.Queue) -> None:
+    """Olha as portas USB do PC. Um Cardputer que aparece e não responde ao shell, mas responde
+    ao carregador da ROM, está parado no modo de gravar: manda ("modo_gravar", porta) à fila."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return  # sem o pyserial
+    try:
+        import esptool  # noqa: F401  (só confere se existe)
+    except ImportError:
+        return
+    vistas: dict[str, float] = {}  # porta -> quando apareceu (0 = já conferida)
+    while True:
+        agora = time.time()
+        portas = {p.device for p in list_ports.comports() if p.vid == VID_ESPRESSIF}
+        for p in list(vistas):
+            if p not in portas:
+                del vistas[p]
+        for p in portas:
+            vistas.setdefault(p, agora)
+        for p, quando in list(vistas.items()):
+            if not quando or agora - quando < 3:  # espera o boot terminar
+                continue
+            vistas[p] = 0
+            r = _responde_shell(p)
+            if r is False and _esptool(p, "no_reset"):
+                fila.put(("modo_gravar", p))
+            elif r is False:
+                # Não respondeu a nada: limpa a linha do shell (o esptool mandou bytes).
+                try:
+                    import serial
+                    with serial.Serial(p, 115200, timeout=0.2) as sp:
+                        sp.write(b"\r\n")
+                except Exception:
+                    pass
+        time.sleep(2)
+
+
+def ligar_cardputer(porta: str) -> bool:
+    """Tira o Cardputer do modo de gravar: reseta e o Aurium começa."""
+    return _esptool(porta, "hard_reset")
+
+
 class Principal:
     def __init__(self, raiz: tk.Tk, url: str):
         self.raiz = raiz
@@ -671,8 +859,11 @@ class Principal:
         self.visor: Visualizador | None = None
         self.sessao_com = ""
         self.compartilhado: tk.Toplevel | None = None  # aviso "este PC está sendo controlado"
+        self.vizinhos: dict[str, tuple[str, float]] = {}  # Cardputers da rede: id -> (nome, visto em)
+        self.ja_ofereci: set[str] = set()                  # já perguntei se quer conectar
+        self.perguntando = False
 
-        raiz.title("M5Remote")
+        raiz.title("Aurium Remote")
         raiz.configure(bg="#F4F4F4")
         raiz.geometry("760x480")
         raiz.minsize(620, 400)
@@ -680,7 +871,7 @@ class Principal:
         # Topo: logo + caixa do ID remoto + Conectar
         topo = tk.Frame(raiz, bg="#FFFFFF", height=56)
         topo.pack(fill="x")
-        tk.Label(topo, text="◆ M5Remote", bg="#FFFFFF", fg=AZUL, font=("Segoe UI Semibold", 13)).pack(side="left", padx=(16, 12), pady=12)
+        tk.Label(topo, text="◆ Aurium Remote", bg="#FFFFFF", fg=AZUL, font=("Segoe UI Semibold", 13)).pack(side="left", padx=(16, 12), pady=12)
         self.ponto = tk.Label(topo, text="●", bg="#FFFFFF", fg="#B0B0B0", font=("Segoe UI", 12))
         self.ponto.pack(side="left")
         self.caixa = tk.Entry(topo, font=("Segoe UI", 12), relief="solid", bd=1, fg="#333333",
@@ -704,6 +895,12 @@ class Principal:
         self.status = tk.Label(raiz, text="", bg="#F4F4F4", fg="#666666", font=("Segoe UI", 10), anchor="w")
         self.status.pack(fill="x", padx=42)
 
+        # Na sua rede
+        self.titulo_rede = tk.Label(raiz, text="Na sua rede", bg="#F4F4F4", fg=AZUL, font=("Segoe UI Semibold", 12), anchor="w")
+        self.rede_local = tk.Frame(raiz, bg="#F4F4F4")
+        self.marca_rede = tk.Frame(raiz, bg="#F4F4F4")  # lugar da seção (aparece só com algum Cardputer)
+        self.marca_rede.pack(fill="x")
+
         # Recentes
         tk.Label(raiz, text="Recentes", bg="#F4F4F4", fg=AZUL, font=("Segoe UI Semibold", 12), anchor="w").pack(fill="x", padx=40, pady=(26, 2))
         tk.Frame(raiz, bg="#D0D0D0", height=1).pack(fill="x", padx=40)
@@ -712,7 +909,10 @@ class Principal:
         self.desenhar_recentes()
 
         self.rede.start()
+        threading.Thread(target=ouvir_vizinhos, args=(self.fila,), daemon=True).start()
+        threading.Thread(target=vigiar_usb, args=(self.fila,), daemon=True).start()
         raiz.after(15, self.consumir)
+        raiz.after(3000, self.podar_vizinhos)
 
     # --- telas --------------------------------------------------------------------------
 
@@ -735,6 +935,79 @@ class Principal:
             l2.pack(anchor="w", padx=10, pady=(0, 8))
             for w in (cartao, l1, l2):
                 w.bind("<Button-1>", lambda e, i=r["id"]: self.conectar(i))
+
+    # --- Cardputers na mesma rede -----------------------------------------------------------
+
+    def desenhar_vizinhos(self) -> None:
+        for w in self.rede_local.winfo_children():
+            w.destroy()
+        if not self.vizinhos:
+            self.titulo_rede.pack_forget()
+            self.rede_local.pack_forget()
+            return
+        if not self.titulo_rede.winfo_ismapped():
+            self.titulo_rede.pack(in_=self.marca_rede, fill="x", padx=40, pady=(18, 2))
+            self.rede_local.pack(in_=self.marca_rede, fill="x", padx=40, pady=(4, 0))
+        for ident, (nome, _) in sorted(self.vizinhos.items()):
+            linha = tk.Frame(self.rede_local, bg="#FFFFFF", highlightthickness=1, highlightbackground="#DDDDDD")
+            linha.pack(fill="x", pady=2)
+            tk.Label(linha, text="●", bg="#FFFFFF", fg="#2E9E44", font=("Segoe UI", 10)).pack(side="left", padx=(10, 4), pady=6)
+            tk.Label(linha, text=nome or "Cardputer", bg="#FFFFFF", fg="#333333", font=("Segoe UI Semibold", 11)).pack(side="left")
+            tk.Label(linha, text=formatar_id(ident), bg="#FFFFFF", fg="#888888", font=("Segoe UI", 10)).pack(side="left", padx=10)
+            tk.Button(linha, text="Conectar", command=lambda i=ident: self.conectar(i), bg=AZUL, fg="white", relief="flat",
+                      activebackground="#007090", activeforeground="white", font=("Segoe UI Semibold", 9),
+                      padx=10, cursor="hand2").pack(side="right", padx=8, pady=4)
+
+    def vizinho(self, ident: str, nome: str) -> None:
+        if ident == self.cfg["id"]:
+            return
+        novo = ident not in self.vizinhos or self.vizinhos[ident][0] != nome
+        self.vizinhos[ident] = (nome, time.time())
+        if novo:
+            self.desenhar_vizinhos()
+        if ident in self.ja_ofereci or self.visor or self.compartilhado or self.perguntando:
+            return
+        self.ja_ofereci.add(ident)
+        self.perguntando = True
+        try:
+            sim = messagebox.askyesno(
+                "Aurium Remote",
+                f"O Cardputer \"{nome or 'Cardputer'}\" (ID {formatar_id(ident)}) está na sua rede.\n\n"
+                "Deseja se conectar a ele? O pedido vai para o Cardputer, que precisa aceitar.",
+                parent=self.raiz)
+        finally:
+            self.perguntando = False
+        if sim:
+            self.conectar(ident)
+
+    def podar_vizinhos(self) -> None:
+        agora = time.time()
+        velhos = [i for i, (_, t) in self.vizinhos.items() if agora - t > 8]
+        for i in velhos:
+            del self.vizinhos[i]
+        if velhos:
+            self.desenhar_vizinhos()
+        self.raiz.after(3000, self.podar_vizinhos)
+
+    def modo_gravar(self, porta: str) -> None:
+        if self.perguntando:
+            return
+        self.perguntando = True
+        try:
+            sim = messagebox.askyesno(
+                "Aurium Remote",
+                f"Há um Cardputer no cabo USB ({porta}) parado no modo de gravar firmware.\n\n"
+                "Deseja ligar o M5 para começar a usar?", parent=self.raiz)
+        finally:
+            self.perguntando = False
+        if not sim:
+            return
+        self.dizer(f"Ligando o Cardputer em {porta}…")
+
+        def ligar():
+            ok = ligar_cardputer(porta)
+            self.fila.put(("ligado_usb", porta, ok))
+        threading.Thread(target=ligar, daemon=True).start()
 
     def lembrar(self, ident: str, nome: str) -> None:
         rec = [r for r in self.cfg["recentes"] if r["id"] != ident]
@@ -768,10 +1041,10 @@ class Principal:
 
     def comecar_compartilhar(self, d: dict) -> None:
         nome = d.get("nome") or "Cardputer"
-        self.rede.compartilhar = Compartilhamento(self.rede)
+        self.rede.compartilhar = Compartilhamento(self.rede, lambda: self.fila.put(("esgotado",)))
         self.dizer(f"Este PC está sendo controlado por {nome} ({formatar_id(d.get('com', ''))}).", "#B00020")
         w = self.compartilhado = tk.Toplevel(self.raiz)
-        w.title("M5Remote")
+        w.title("Aurium Remote")
         w.configure(bg="#B00020")
         w.attributes("-topmost", True)
         w.resizable(False, False)
@@ -815,6 +1088,20 @@ class Principal:
                         self.visor.raiz.destroy()
                         self.visor = None
                     self.parar_compartilhar()
+                elif tipo == "vizinho":  # pela after: a pergunta não segura a fila
+                    self.raiz.after(0, self.vizinho, resto[0], resto[1])
+                elif tipo == "modo_gravar":
+                    self.raiz.after(0, self.modo_gravar, resto[0])
+                elif tipo == "ligado_usb":
+                    if resto[1]:
+                        self.dizer(f"Cardputer ligado ({resto[0]}). O Aurium está começando.", "#2E7D32")
+                    else:
+                        self.dizer(f"Não consegui ligar o Cardputer em {resto[0]}. Desligue e ligue pela chave.", "#B00020")
+                elif tipo == "esgotado":
+                    if self.rede.compartilhar is not None:
+                        self.rede.mandar_json({"t": "fim"})
+                        self.parar_compartilhar()
+                        self.dizer("O Cardputer parou de responder por 1 minuto: sessão encerrada.")
                 elif tipo == "msg":
                     self.mensagem(resto[0])
         except queue.Empty:
@@ -842,7 +1129,7 @@ class Principal:
             self.raiz.lift()
             self.raiz.attributes("-topmost", True)
             sim = messagebox.askyesno(
-                "M5Remote: pedido de acesso",
+                "Aurium Remote: pedido de acesso",
                 f"{nome} (ID {formatar_id(de)}) quer ver a tela deste PC e controlar o mouse e o teclado.\n\n"
                 "Aceite só se for você ou alguém de confiança. Aceitar?",
                 icon="warning", default="no", parent=self.raiz)
@@ -860,7 +1147,7 @@ class Principal:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="M5Remote: acesso ao Cardputer (Aurium OS) pela internet")
+    ap = argparse.ArgumentParser(description="Aurium Remote: acesso ao Cardputer (Aurium OS) pela internet")
     ap.add_argument("--servidor", default=SERVIDOR, help="endereço do servidor (wss://.../ws)")
     a = ap.parse_args()
     if not MOLDURA.exists():
