@@ -7,11 +7,13 @@
 #include <WiFiClientSecure.h>
 #include <WiFiUDP.h>
 #include "mbedtls/base64.h"
+#include "mbedtls/md.h"
 #include "rom/crc.h"
 #include "../hal/hal.h"
 #include "../hal/teclado.h"
 #include "config.h"
 #include "memoria.h"
+#include "rede.h"
 #include "wifi.h"
 
 namespace m5remote {
@@ -55,8 +57,48 @@ void lembrarPc(const char* id, const char* nome) {
         if (!linha.startsWith(String(id) + "\t")) { novo += linha; n++; }
         i = fim + 1;
     }
+    // Quem saiu da lista (passou de MAX_RECENTES) perde a autorização.
+    while (i < (int)antes.length()) {
+        int fim = antes.indexOf('\n', i);
+        if (fim < 0) break;
+        String velho = "k" + antes.substring(i, i + 9);
+        if (p.isKey(velho.c_str())) p.remove(velho.c_str());
+        i = fim + 1;
+    }
     p.putString("pcs", novo);
     p.end();
+}
+
+// --- PCs autorizados ----------------------------------------------------------------------
+// O PC que este aparelho aceitou uma vez (pop-up de Decisão) recebe uma chave de 32 bytes
+// ('P' + chave, pela sessão). Com ela, ele entra depois pela rede local ou pelo cabo USB
+// sem o pop-up, mesmo com o app fechado. NVS "remote", chave "k<id do PC>". Esquecer o PC
+// na lista do app apaga a chave.
+int g_temChave = -1;  // -1 = não sabe ainda
+
+bool chaveDe(const char* id, uint8_t k[32]) {
+    if (strlen(id) != 9) return false;
+    char nome[12];
+    snprintf(nome, sizeof(nome), "k%s", id);
+    Preferences p;
+    p.begin("remote", true);
+    const bool ok = p.isKey(nome) && p.getBytesLength(nome) == 32 && p.getBytes(nome, k, 32) == 32;
+    p.end();
+    return ok;
+}
+
+bool autorizarPc(const char* id, uint8_t k[32]) {
+    if (chaveDe(id, k)) return true;
+    if (strlen(id) != 9) return false;
+    for (int i = 0; i < 32; i++) k[i] = (uint8_t)esp_random();
+    char nome[12];
+    snprintf(nome, sizeof(nome), "k%s", id);
+    Preferences p;
+    p.begin("remote", false);
+    const bool ok = p.putBytes(nome, k, 32) == 32;
+    p.end();
+    g_temChave = -1;
+    return ok;
 }
 
 // --- Aviso na rede local ----------------------------------------------------------------
@@ -175,6 +217,35 @@ constexpr uint32_t PING_MS = 25000;         // mantém a conexão viva atrás do
 constexpr uint32_t RECONECTAR_MS = 8000;
 constexpr size_t MAX_RECEBIDA = 768;
 
+// --- Ligação local (rede local ou cabo USB) -----------------------------------------------
+// Só para PCs autorizados (acima). Os dois caminhos usam pacotes: 0x00, COBS(cabeçalho +
+// dados + CRC32), 0x00. O cabeçalho é o opcode do WebSocket (1 texto, 2 binário, 0
+// continuação) com o bit 0x80 no último pedaço. Na serial, os logs do sistema caem entre
+// os 0x00 e o PC descarta (o CRC não confere). O resto é o mesmo protocolo da sessão pelo
+// servidor ('I', 'S', 'F' daqui; 'K', 'R' do PC; "fim" em JSON).
+//   aparelho -> PC  {"t":"aurium","v":1,"id":..,"nome":..,"n":"<16 bytes hex>"}
+//   PC -> aparelho  {"t":"auth","id":"<PC>","nome":..,"n":"<16 hex>","h":hmac(K,"pc"+nA+nP)}
+//   aparelho -> PC  {"t":"ok","h":hmac(K,"m5"+nP+nA)}, e a sessão começa
+enum class Link : uint8_t { Servidor, Lan, Usb };
+enum class Fase : uint8_t { Nada, Autenticando, Sessao };
+constexpr uint16_t PORTA_LAN = 41931;
+constexpr uint32_t PRAZO_AUTH_MS = 5000;
+constexpr uint32_t LOCAL_PING_MS = 2000, LOCAL_ESPERA_MS = 8000;
+Link g_link = Link::Servidor;
+Fase g_fase = Fase::Nada;
+Stream* g_local = nullptr;
+WiFiServer g_lanSrv(PORTA_LAN);
+WiFiClient g_lanCli;
+bool g_lanOuvindo = false;
+char g_nonce[33] = "";
+uint32_t g_prazo = 0, g_ultimoRecebido = 0, g_bloqueioAte = 0;
+uint8_t g_raw[640];      // pacote recebido, ainda em COBS
+size_t g_rawTam = 0;
+bool g_rawGrande = false;
+// PC sem a chave pedindo pelo cabo, esperando o pop-up (tratarAuth).
+char g_pendId[10] = "", g_pendNome[33] = "", g_pendN[33] = "";
+bool g_pendente = false;
+
 // --- Estado ------------------------------------------------------------------------------
 bool g_ligado = false;
 Estado g_estado = Estado::Desligado;
@@ -201,6 +272,13 @@ bool g_fin = false;         // FIN do quadro atual
 
 // Vendo um PC: o JPEG recebido.
 constexpr size_t QUADRO_MAX = 32 * 1024;
+// Sessão só de teclado e mouse: ida e volta do 'P' (qualidade da conexão).
+constexpr uint32_t ECO_MS = 2000;
+bool g_soEntrada = false;
+bool g_ecoPendente = false;
+uint32_t g_ecoEm = 0;
+int g_ping = -1;
+
 uint8_t* g_jpg = nullptr;
 size_t g_jpgTam = 0;
 bool g_jpgPronto = false;   // chegou inteiro e falta desenhar
@@ -264,7 +342,10 @@ bool escreverTudo(const uint8_t* p, size_t n) {
 // Um quadro (ou fragmento) mascarado. 'partes' são pedaços do payload, escritos em sequência.
 struct Parte { const uint8_t* p; size_t n; };
 
+bool mandarLocal(uint8_t opcode, bool fin, const Parte* partes, int nPartes);
+
 bool mandarQuadro(uint8_t opcode, bool fin, const Parte* partes, int nPartes) {
+    if (g_link != Link::Servidor) return mandarLocal(opcode, fin, partes, nPartes);
     if (!g_tls) return false;
     size_t total = 0;
     for (int i = 0; i < nPartes; i++) total += partes[i].n;
@@ -330,7 +411,10 @@ void fecharConexao(const char* motivo) {
     g_comId[0] = g_pedidoDe[0] = 0;
 }
 
+void encerrarLocal(const char* motivo);
+
 void falhar(const char* motivo) {
+    if (g_link != Link::Servidor) { encerrarLocal(motivo); return; }
     strlcpy(g_erro, motivo, sizeof(g_erro));
     fecharConexao(motivo);
     g_estado = Estado::Erro;
@@ -353,6 +437,7 @@ bool conectar() {
     g_tls->setTimeout(6);
     Serial.printf("[remote] conectando em %s:%u%s...\n", g_host, g_porta, g_semTls ? " (SEM TLS: teste)" : "");
     if (!g_tls->connect(g_host, g_porta)) { falhar("servidor inacessivel"); return false; }
+    g_tls->setNoDelay(true);  // as entradas são pacotes pequenos: não espera juntar
 
     uint8_t chave[16];
     for (int i = 0; i < 16; i++) chave[i] = esp_random();
@@ -437,7 +522,7 @@ bool mandarFaixa(int y, int h, const uint16_t* px, size_t n) {
     const bool usarRle = rle < cru;
     const size_t dados = usarRle ? rle : cru;
     const uint8_t opcode = g_mensagemAberta ? 0x0 : 0x2;
-    uint8_t cab[10];
+    uint8_t cab[16];  // 'I' (5 bytes, só na primeira) + 'S' (6)
     int c = 0;
     if (g_mandarInfo) {
         auto& t = hal::tela();
@@ -532,8 +617,8 @@ void tratarTexto(const char* s) {
         if (!strcmp(d["papel"] | "", "controla")) {
             // Este aparelho vai ver o PC.
             if (g_estado != Estado::Pedindo) { mandarTexto("{\"t\":\"fim\"}"); return; }
-            g_jpg = (uint8_t*)malloc(QUADRO_MAX);
-            if (!g_jpg) {
+            g_jpg = g_soEntrada ? nullptr : (uint8_t*)malloc(QUADRO_MAX);
+            if (!g_jpg && !g_soEntrada) {
                 Serial.println("[remote] sem RAM para o quadro; encerrando");
                 strlcpy(g_resultado, "sem_ram", sizeof(g_resultado));
                 g_estado = Estado::Pronto;
@@ -544,11 +629,25 @@ void tratarTexto(const char* s) {
             g_jpgPronto = false;
             g_resultado[0] = 0;
             g_estado = Estado::Vendo;
-            Serial.printf("[remote] vendo o PC %s (%s)\n", g_comId, g_comNome);
+            g_ping = -1;
+            g_ecoPendente = false;
+            g_ecoEm = millis() - ECO_MS;
+            const uint8_t modo[2] = {'E', (uint8_t)g_soEntrada};
+            Parte pm{modo, 2};
+            if (!mandarQuadro(0x2, true, &pm, 1)) { falhar("falha no envio"); return; }
+            Serial.printf("[remote] %s o PC %s (%s)\n", g_soEntrada ? "teclado e mouse para" : "vendo", g_comId, g_comNome);
             memoria::imprimir("remote vendo");
             return;
         }
         iniciarSessao();
+        // Este aparelho aceitou o PC: ele recebe a chave para entrar depois pela rede local
+        // ou pelo cabo, sem o pop-up.
+        uint8_t k[33];
+        if (g_estado == Estado::EmSessao && !strcmp(d["tipo"] | "", "pc") && autorizarPc(g_comId, k + 1)) {
+            k[0] = 'P';
+            Parte p{k, sizeof(k)};
+            mandarQuadro(0x2, true, &p, 1);
+        }
     } else if (!strcmp(t, "fim")) {
         Serial.printf("[remote] sessao encerrada (%s)\n", (const char*)(d["motivo"] | ""));
         teclado::soltarRemotas();
@@ -556,6 +655,7 @@ void tratarTexto(const char* s) {
         soltarCaptura();
         g_comId[0] = 0;
         g_estado = Estado::Pronto;
+        if (g_link != Link::Servidor) { g_fase = Fase::Nada; encerrarLocal("o PC encerrou"); }
     } else if (!strcmp(t, "recusado")) {
         Serial.println("[remote] o PC recusou o acesso");
         strlcpy(g_resultado, "recusado", sizeof(g_resultado));
@@ -569,10 +669,24 @@ void tratarTexto(const char* s) {
 }
 
 void tratarBinario(const uint8_t* p, size_t n) {
+    if (g_estado == Estado::Vendo && g_soEntrada && n == 5 && p[0] == 'P') {
+        uint32_t quando;
+        memcpy(&quando, p + 1, 4);
+        if (!g_ecoPendente || quando != g_ecoEm) return;  // resposta velha
+        g_ecoPendente = false;
+        const int ms = (int)(millis() - quando);
+        g_ping = g_ping < 0 ? ms : (g_ping * 2 + ms) / 3;
+        return;
+    }
     if (g_estado != Estado::EmSessao) return;
     for (size_t i = 0; i < n;) {
         if (p[i] == 'K' && i + 4 <= n) { teclado::remota(p[i + 1], p[i + 2], p[i + 3] != 0); i += 4; }
         else if (p[i] == 'R') { teclado::soltarRemotas(); i++; }
+        else if (p[i] == 'X') {  // o PC perdeu um pedaço: manda a tela inteira de novo
+            for (int j = 0; j < MAX_FAIXAS; j++) g_crcValido[j] = false;
+            g_mandarInfo = true;
+            i++;
+        }
         else break;
     }
 }
@@ -590,7 +704,7 @@ void fimDaMensagem() {
     if (!g_recGrande) {
         if (g_recOpcode == 0x1) {
             g_rec[g_recTam < MAX_RECEBIDA ? g_recTam : MAX_RECEBIDA - 1] = 0;
-            if (strcmp((const char*)g_rec, "pong")) tratarTexto((const char*)g_rec);
+            if (strcmp((const char*)g_rec, "pong") && strcmp((const char*)g_rec, "ping")) tratarTexto((const char*)g_rec);
         } else if (g_recOpcode == 0x2) {
             tratarBinario(g_rec, g_recTam);
         }
@@ -651,6 +765,293 @@ void receber() {
     }
 }
 
+
+// --- Ligação local: envio ----------------------------------------------------------------
+bool escreverLocal(const uint8_t* p, size_t n) {
+    if (!g_local) return false;
+    const uint32_t t0 = millis();
+    while (n) {
+        size_t k = g_local->write(p, n);
+        if (!k) {
+            if ((g_link == Link::Lan && !g_lanCli.connected()) || millis() - t0 > 2000) return false;
+            delay(1);
+            continue;
+        }
+        p += k;
+        n -= k;
+    }
+    return true;
+}
+
+struct Cobs {  // codificador COBS em blocos de até 254 bytes
+    uint8_t blk[256];
+    int n = 1;
+    bool ok = true;
+    void fechar() { blk[0] = (uint8_t)n; ok = ok && escreverLocal(blk, n); n = 1; }
+    void por(uint8_t b) {
+        if (b == 0) { fechar(); return; }
+        blk[n++] = b;
+        if (n == 255) fechar();
+    }
+};
+
+bool mandarLocal(uint8_t opcode, bool fin, const Parte* partes, int nPartes) {
+    if (!g_local) return false;
+    const uint8_t zero = 0;
+    if (!escreverLocal(&zero, 1)) return false;
+    Cobs c;
+    const uint8_t cab = (fin ? 0x80 : 0) | opcode;
+    uint32_t crc = crc32_le(0, &cab, 1);
+    c.por(cab);
+    for (int i = 0; i < nPartes; i++) {
+        crc = crc32_le(crc, partes[i].p, partes[i].n);
+        for (size_t j = 0; j < partes[i].n; j++) c.por(partes[i].p[j]);
+    }
+    for (int i = 0; i < 4; i++) c.por((uint8_t)(crc >> (8 * i)));
+    c.fechar();
+    const bool ok = c.ok && escreverLocal(&zero, 1);
+    g_ultimoEnvio = millis();
+    return ok;
+}
+
+// --- Ligação local: autenticação ---------------------------------------------------------
+void hmacHex(const uint8_t k[32], const char* a, const char* b, const char* c, char out[65]) {
+    uint8_t h[32];
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+    mbedtls_md_hmac_starts(&ctx, k, 32);
+    mbedtls_md_hmac_update(&ctx, (const uint8_t*)a, strlen(a));
+    mbedtls_md_hmac_update(&ctx, (const uint8_t*)b, strlen(b));
+    mbedtls_md_hmac_update(&ctx, (const uint8_t*)c, strlen(c));
+    mbedtls_md_hmac_finish(&ctx, h);
+    mbedtls_md_free(&ctx);
+    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", h[i]);
+}
+
+bool iguais(const char* a, const char* b, size_t n) {  // sem atalho no tempo
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= (uint8_t)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+void abrirLocal() {
+    carregarId();
+    for (int i = 0; i < 16; i++) snprintf(g_nonce + i * 2, 3, "%02x", (unsigned)(esp_random() & 0xFF));
+    g_fase = Fase::Autenticando;
+    g_prazo = millis() + PRAZO_AUTH_MS;
+    g_ultimoRecebido = millis();
+    g_rawTam = 0;
+    g_rawGrande = false;
+    g_recTam = 0;
+    g_recGrande = false;
+    JsonDocument d;
+    d["t"] = "aurium";
+    d["v"] = 1;
+    d["id"] = g_id;
+    d["nome"] = config::aparelho().nome;
+    d["n"] = g_nonce;
+    mandarJson(d);
+}
+
+void encerrarLocal(const char* motivo) {
+    if (g_link == Link::Servidor) return;
+    if (g_fase == Fase::Sessao) mandarTexto("{\"t\":\"fim\"}");
+    teclado::soltarRemotas();
+    soltarCaptura();
+    if (g_link == Link::Lan) g_lanCli.stop();
+    Serial.printf("[remote] sessao local (%s) encerrada: %s\n", g_link == Link::Lan ? "rede" : "usb", motivo);
+    g_local = nullptr;
+    g_link = Link::Servidor;
+    g_fase = Fase::Nada;
+    g_pendente = false;
+    g_comId[0] = 0;
+    if (g_estado == Estado::EmSessao) g_estado = Estado::Desligado;  // o servidor volta sozinho
+    g_proximaTentativa = 0;
+    memoria::imprimir("remote local fim");
+}
+
+// Pedido pelo cabo de um PC sem a chave: espera a pessoa aceitar no pop-up de Decisão
+// (o sistema mostra em qualquer tela, sem o app aberto; core/sistema.cpp).
+
+void aceitarLocal(const char* id, const char* nome, const char* nP, const uint8_t k[32], bool mandarChave) {
+    char resp[65];
+    hmacHex(k, "m5", nP, g_nonce, resp);
+    JsonDocument r;
+    r["t"] = "ok";
+    r["h"] = resp;
+    if (!mandarJson(r)) { encerrarLocal("falha no envio"); return; }
+    // Com o app aberto, a ligação com o servidor sai durante a sessão local e volta depois.
+    if (g_tls) {
+        WiFiClient* c = g_tls;
+        g_tls = nullptr;
+        c->stop();
+        delete c;
+    }
+    strlcpy(g_comId, id, sizeof(g_comId));
+    strlcpy(g_comNome, nome && *nome ? nome : "PC", sizeof(g_comNome));
+    lembrarPc(g_comId, g_comNome);
+    g_fase = Fase::Sessao;
+    Serial.printf("[remote] PC %s (%s) pela %s\n", g_comId, g_comNome, g_link == Link::Usb ? "USB" : "rede local");
+    iniciarSessao();
+    if (g_estado != Estado::EmSessao) { encerrarLocal("sem RAM"); return; }
+    if (mandarChave) {  // aceito agora: a chave para entrar depois sem o pop-up
+        uint8_t m[33];
+        m[0] = 'P';
+        memcpy(m + 1, k, 32);
+        Parte p{m, sizeof(m)};
+        mandarQuadro(0x2, true, &p, 1);
+    }
+}
+
+void tratarAuth(const char* s) {
+    if (g_pendente) return;  // já está esperando a resposta da pessoa
+    JsonDocument d;
+    uint8_t k[32];
+    char esperado[65];
+    const char* id = "";
+    const char* nP = "";
+    const char* h = "";
+    if (!deserializeJson(d, s) && !strcmp(d["t"] | "", "auth")) {
+        id = d["id"] | "";
+        nP = d["n"] | "";
+        h = d["h"] | "";
+    }
+    const bool formato = strlen(id) == 9 && strlen(nP) == 32;
+    bool valido = false;
+    if (formato && strlen(h) == 64 && chaveDe(id, k)) {
+        hmacHex(k, "pc", g_nonce, nP, esperado);
+        valido = iguais(esperado, h, 64);
+    }
+    if (valido) { aceitarLocal(id, d["nome"] | "PC", nP, k, false); return; }
+    if (formato && g_link == Link::Usb) {
+        // Sem a chave, pelo cabo: pergunta no aparelho.
+        strlcpy(g_pendId, id, sizeof(g_pendId));
+        strlcpy(g_pendNome, d["nome"] | "PC", sizeof(g_pendNome));
+        strlcpy(g_pendN, nP, sizeof(g_pendN));
+        g_pendente = true;
+        g_prazo = millis() + 60000;
+        mandarTexto("{\"t\":\"esperando\"}");
+        Serial.printf("[remote] pedido pelo cabo de %s (%s): esperando a pessoa aceitar\n", g_pendId, g_pendNome);
+        return;
+    }
+    mandarTexto("{\"t\":\"erro\",\"motivo\":\"nao_autorizado\"}");
+    g_bloqueioAte = millis() + 3000;
+    encerrarLocal(formato ? "chave errada" : "PC nao autorizado");
+}
+
+// --- Ligação local: recepção -------------------------------------------------------------
+void pacoteLocal(uint8_t* p, size_t n) {
+    // Decodifica o COBS no lugar.
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        const uint8_t code = p[i++];
+        if (!code || i + code - 1 > n) return;
+        for (uint8_t j = 1; j < code; j++) p[o++] = p[i++];
+        if (code < 0xFF && i < n) p[o++] = 0;
+    }
+    if (o < 5) return;
+    uint32_t crc;
+    memcpy(&crc, p + o - 4, 4);
+    if (crc32_le(0, p, o - 4) != crc) return;
+    g_ultimoRecebido = millis();
+    const uint8_t op = p[0] & 0x0F;
+    const bool fin = p[0] & 0x80;
+    const uint8_t* dados = p + 1;
+    const size_t tam = o - 5;
+    if (g_fase == Fase::Autenticando) {
+        if (op != 0x1 || !fin || tam >= MAX_RECEBIDA) return;
+        memcpy(g_rec, dados, tam);
+        g_rec[tam] = 0;
+        tratarAuth((const char*)g_rec);
+        return;
+    }
+    if (op == 0x1 || op == 0x2) { g_recOpcode = op; g_recTam = 0; g_recGrande = false; }
+    else if (op != 0x0) return;
+    if (g_recTam + tam < MAX_RECEBIDA - 1) { memcpy(g_rec + g_recTam, dados, tam); g_recTam += tam; }
+    else g_recGrande = true;
+    if (fin) fimDaMensagem();
+}
+
+void receberLocal() {
+    int limite = 2048;  // não segura o sistema numa enxurrada
+    while (g_local && g_local->available() && limite-- > 0) {
+        const int c = g_local->read();
+        if (c < 0) break;
+        if (c == 0) {
+            if (g_rawTam && !g_rawGrande) pacoteLocal(g_raw, g_rawTam);
+            g_rawTam = 0;
+            g_rawGrande = false;
+            if (g_link == Link::Servidor) return;  // encerrou no meio
+        } else if (g_rawTam < sizeof(g_raw)) g_raw[g_rawTam++] = (uint8_t)c;
+        else g_rawGrande = true;
+    }
+}
+
+bool temChave() {
+    if (g_temChave < 0) {
+        Preferences p;
+        p.begin("remote", true);
+        String s = p.isKey("pcs") ? p.getString("pcs") : String();
+        g_temChave = 0;
+        for (int i = 0; i + 9 <= (int)s.length(); ) {
+            String nome = "k" + s.substring(i, i + 9);
+            if (p.isKey(nome.c_str())) { g_temChave = 1; break; }
+            int fim = s.indexOf('\n', i);
+            if (fim < 0) break;
+            i = fim + 1;
+        }
+        p.end();
+    }
+    return g_temChave == 1;
+}
+
+bool ocupado() {
+    return g_estado == Estado::Pedido || g_estado == Estado::EmSessao || g_estado == Estado::Pedindo ||
+           g_estado == Estado::Vendo;
+}
+
+void atualizarLocal() {
+    const bool wifiOk = wifi::estado() == wifi::Estado::Conectado;
+    const bool ouvir = wifiOk && temChave();
+    if (ouvir && !g_lanOuvindo) {
+        g_lanSrv.begin();
+        g_lanSrv.setNoDelay(true);
+        g_lanOuvindo = true;
+        Serial.printf("[remote] rede local: atendendo PCs autorizados na porta %u\n", PORTA_LAN);
+    } else if (!ouvir && g_lanOuvindo) {
+        if (g_link == Link::Lan) encerrarLocal("sem Wi-Fi");
+        g_lanSrv.end();
+        g_lanOuvindo = false;
+    }
+    if (g_lanOuvindo) {
+        WiFiClient c = g_lanSrv.accept();
+        if (c) {
+            if (g_link != Link::Servidor || ocupado() || (int32_t)(millis() - g_bloqueioAte) < 0 ||
+                !rede::mesmaSubrede(c.remoteIP())) {
+                c.stop();
+            } else {
+                g_lanCli = c;
+                g_lanCli.setNoDelay(true);
+                g_local = &g_lanCli;
+                g_link = Link::Lan;
+                abrirLocal();
+            }
+        }
+    }
+    if (g_link == Link::Servidor) return;
+    if (g_link == Link::Lan && !g_lanCli.connected()) { encerrarLocal("o PC saiu"); return; }
+    receberLocal();
+    if (g_link == Link::Servidor) return;
+    if (g_fase == Fase::Autenticando) {
+        if ((int32_t)(millis() - g_prazo) > 0) { g_bloqueioAte = millis() + 3000; encerrarLocal("sem autenticacao"); }
+        return;
+    }
+    if (millis() - g_ultimoRecebido > LOCAL_ESPERA_MS) { encerrarLocal("o PC parou de responder"); return; }
+    if (g_estado == Estado::EmSessao && g_buf) transmitir();
+    if (g_link != Link::Servidor && !g_mensagemAberta && millis() - g_ultimoEnvio > LOCAL_PING_MS) mandarTexto("ping");
+}
+
 }  // namespace
 
 // ==========================================================================================
@@ -700,7 +1101,7 @@ void encerrarSessao() {
     mandarTexto("{\"t\":\"fim\"}");
 }
 
-bool pedir(const char* id9) {
+bool pedir(const char* id9, bool soEntrada) {
     if (g_estado != Estado::Pronto || !g_tls || strlen(id9) != 9) return false;
     JsonDocument d;
     d["t"] = "pedir";
@@ -709,12 +1110,39 @@ bool pedir(const char* id9) {
     strlcpy(g_comId, id9, sizeof(g_comId));
     g_comNome[0] = 0;
     if (!mandarJson(d)) { falhar("falha no envio"); return false; }
+    g_soEntrada = soEntrada;
     g_estado = Estado::Pedindo;
     Serial.printf("[remote] pedindo acesso a %s\n", id9);
     return true;
 }
 
 const char* resultadoPedido() { return g_resultado; }
+
+bool soEntrada() { return g_soEntrada; }
+int pingMs() { return g_ping; }
+
+Conexao conexao() {
+    const int espera = g_ecoPendente ? (int)(millis() - g_ecoEm) : 0;
+    if (espera > 5000) return Conexao::SemResposta;
+    if (g_ping < 0) return Conexao::Medindo;
+    const int v = espera > g_ping ? espera : g_ping;  // o que ainda não voltou também conta
+    // Pelo servidor, numa rede boa, já são ~300 ms (medido em 2026-12-21: ele fica longe).
+    return v < 500 ? Conexao::Estavel : v < 1000 ? Conexao::Instavel : Conexao::Ruim;
+}
+
+// Também roda com o app minimizado: o PC sabe que o aparelho continua ali.
+static void ecoar() {
+    if (g_estado != Estado::Vendo || !g_soEntrada || millis() - g_ecoEm < ECO_MS) return;
+    if (g_ecoPendente) {
+        if (millis() - g_ecoEm < 10000) return;  // ainda espera a resposta
+        g_ping = 5000;                           // perdida: "ruim" até voltar uma boa
+    }
+    g_ecoEm = millis();
+    g_ecoPendente = true;
+    uint8_t m[5] = {'P'};
+    memcpy(m + 1, &g_ecoEm, 4);
+    mandarEntrada(m, 5);
+}
 
 bool quadro(const uint8_t*& jpg, size_t& n) {
     if (g_estado != Estado::Vendo || !g_jpgPronto) return false;
@@ -738,7 +1166,10 @@ void mandarEntrada(const uint8_t* dados, size_t n) {
 }
 
 static void avisarNaRede() {
-    if (g_estado != Estado::Pronto || millis() - g_avisoEm < AVISO_MS) return;
+    // Com o app aberto e pronto, ou (para os PCs autorizados) atendendo na rede local.
+    const bool app = g_ligado && g_estado == Estado::Pronto;
+    const bool lan = g_lanOuvindo && g_link == Link::Servidor && !ocupado();
+    if ((!app && !lan) || millis() - g_avisoEm < AVISO_MS) return;
     g_avisoEm = millis();
     const IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask();
     IPAddress bc;
@@ -747,7 +1178,8 @@ static void avisarNaRede() {
     d["aurium_remote"] = 1;
     d["id"] = g_id;
     d["nome"] = config::aparelho().nome;
-    char buf[96];
+    if (g_lanOuvindo) d["lan"] = PORTA_LAN;
+    char buf[112];
     const size_t n = serializeJson(d, buf, sizeof(buf));
     if (g_udp.beginPacket(bc, PORTA_AVISO)) {
         g_udp.write((const uint8_t*)buf, n);
@@ -781,10 +1213,62 @@ void esquecerPc(const char* id) {
     Preferences p;
     p.begin("remote", false);
     p.putString("pcs", novo);
+    char k[12];
+    snprintf(k, sizeof(k), "k%s", id);
+    if (p.isKey(k)) p.remove(k);
     p.end();
+    g_temChave = -1;
+    if (g_link != Link::Servidor && !strcmp(g_comId, id)) encerrarLocal("PC esquecido");
+}
+
+bool usbAtivo() { return g_link == Link::Usb; }
+
+bool pedidoLocal(const char*& id, const char*& nome) {
+    if (!g_pendente || g_link == Link::Servidor) return false;
+    id = g_pendId;
+    nome = g_pendNome;
+    return true;
+}
+
+void responderLocal(bool aceitar) {
+    if (!g_pendente || g_link == Link::Servidor) return;
+    g_pendente = false;
+    Serial.printf("[remote] pedido pelo cabo de %s %s\n", g_pendId, aceitar ? "ACEITO" : "recusado");
+    uint8_t k[32];
+    if (!aceitar) {
+        mandarTexto("{\"t\":\"erro\",\"motivo\":\"recusado\"}");
+        g_bloqueioAte = millis() + 3000;
+        encerrarLocal("recusado no aparelho");
+        return;
+    }
+    if (!autorizarPc(g_pendId, k)) { encerrarLocal("sem NVS"); return; }
+    aceitarLocal(g_pendId, g_pendNome, g_pendN, k, true);
+}
+
+bool iniciarUsb() {
+    if (g_link != Link::Servidor || ocupado() || (int32_t)(millis() - g_bloqueioAte) < 0) {
+        Serial.println("remote usb: ocupado");
+        return false;
+    }
+    g_local = &Serial;
+    g_link = Link::Usb;
+    abrirLocal();
+    return true;
+}
+
+void quem() {
+    carregarId();
+    Serial.printf("aurium-remote %s %s\n", g_id, config::aparelho().nome);
 }
 
 void atualizar() {
+    atualizarLocal();
+    // Como teclado e mouse, o rádio não cochila entre os pacotes (atrasaria o ponteiro).
+    static bool acordado = false;
+    const bool quer = g_estado == Estado::Vendo && g_soEntrada;
+    if (quer != acordado) { acordado = quer; WiFi.setSleep(!quer); }
+    if (wifi::estado() == wifi::Estado::Conectado) avisarNaRede();
+    if (g_link != Link::Servidor) return;  // durante a sessão local, o servidor espera
     const bool querConectado = g_ligado || g_estado == Estado::EmSessao || g_estado == Estado::Vendo;
     if (!querConectado) {
         if (g_tls) fecharConexao("app fechado");
@@ -805,9 +1289,9 @@ void atualizar() {
     receber();
     if (!g_tls) return;
     if (g_estado == Estado::EmSessao && g_buf) transmitir();
+    if (g_tls) ecoar();
     if (!g_tls) return;
     if (!g_mensagemAberta && millis() - g_ultimoEnvio > PING_MS) mandarTexto("ping");
-    if (g_ligado) avisarNaRede();
 }
 
 void definirServidor(const char* hostPorta, bool semTls) {
@@ -840,6 +1324,7 @@ void imprimirEstado() {
     Serial.printf("remote: %s, ID %s, servidor %s:%u%s", NOMES[(int)g_estado], f, g_host, g_porta, g_semTls ? " sem TLS" : "");
     if (g_estado == Estado::Pedido) Serial.printf(", pedido de %s (%s)", g_pedidoDe, g_pedidoNome);
     if (g_estado == Estado::EmSessao) Serial.printf(", com %s (%s)", g_comId, g_comNome);
+    if (g_estado == Estado::Vendo) Serial.printf(", %s %s, ida e volta %d ms", g_soEntrada ? "teclado e mouse para" : "vendo", g_comId, g_ping);
     if (g_erro[0]) Serial.printf(", ultimo erro: %s", g_erro);
     Serial.println();
 }

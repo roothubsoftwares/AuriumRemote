@@ -50,6 +50,23 @@ troca para o modo **teclado** (as teclas digitam no PC, inclusive setas, Enter, 
 
 **Opt + I** mostra os controles e **Opt + Q** encerra.
 
+### O Cardputer como teclado e mouse do PC
+
+Depois de escolher o PC, o Cardputer pergunta: **Acessar a tela do PC** (acima) ou **Controlar
+mouse e teclado**. No segundo, o PC não manda a tela nem muda de resolução; o Cardputer mostra um
+desenho com o que está sendo apertado e, embaixo, a qualidade da conexão. Um toque no **Opt** troca
+entre teclado e mouse.
+
+| Mouse | No PC |
+|---|---|
+| `;` `.` `,` `/` | movem o ponteiro (duas juntas = diagonal; segurando, acelera) |
+| A ou Enter / D / E | botão esquerdo / direito / da rodinha (segurar a tecla segura o botão) |
+| Espaço / G | duplo clique / prende o botão esquerdo, para arrastar |
+| W / S | rolam |
+
+**Opt + H** minimiza sem encerrar e **Opt + Q** encerra. Quando uma sessão começa, a janela do
+programa no PC (ou o app no Cardputer, quando é o PC que acessa) se minimiza sozinha.
+
 ### Controle (com a janela do Cardputer em foco)
 
 | No PC | No Cardputer |
@@ -102,8 +119,10 @@ Dados em binário, repassados ao outro lado da sessão:
 
 Com o Cardputer vendo o PC (papel `controla` no aparelho):
 - PC → aparelho: `'J'` + JPEG de 240×135 (até 30 KB). O próximo só vai depois do `'A'`.
+- aparelho → PC, a primeira da sessão: `'E'` modo (0 = quer a tela, 1 = só teclado e mouse). No modo 1
+  o PC não manda `'J'`, e devolve igual cada `'P'` + 4 bytes (mede a ida e volta, a cada 2 s).
 - aparelho → PC: `'A'` (desenhou), `'C'` texto UTF-8, `'V'` tecla do Windows (VK) ctrl alt,
-  `'M'` dx dy (i16 LE, em pixels da tela do Cardputer), `'B'` botão (1 esquerdo, 2 direito) ação
+  `'M'` dx dy (i16 LE, em pixels da tela do Cardputer), `'B'` botão (1 esquerdo, 2 direito, 3 rodinha) ação
   (0 solta, 1 aperta, 2 clique, 3 duplo), `'W'` rolagem (i8), `'Z'` zoom (0 a 3).
 
 ## Arquivos

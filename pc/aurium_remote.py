@@ -46,6 +46,8 @@ from tkinter import messagebox
 
 import ctypes.wintypes as wt
 import hashlib
+import hmac
+import zlib
 import io
 
 import numpy as np
@@ -163,6 +165,7 @@ def carregar_config() -> dict:
         c["id"] = str(100_000_000 + secrets.randbelow(900_000_000))
         c["segredo"] = secrets.token_hex(16)
     c.setdefault("recentes", [])
+    c.setdefault("chaves", {})  # id do Cardputer -> chave (ele aceitou este PC uma vez)
     salvar_config(c)
     return c
 
@@ -235,6 +238,10 @@ class Rede(threading.Thread):
                                 self.cfg["segredo"] = secrets.token_hex(16)
                                 salvar_config(self.cfg)
                                 break
+                            if d.get("t") == "sessao" and d.get("papel") != "controla":
+                                # Já aqui, e não na janela: o 'E' do Cardputer vem logo em seguida.
+                                d["_c"] = self.compartilhar = Compartilhamento(
+                                    self, lambda: self.fila.put(("esgotado",)))
                             self.fila.put(("msg", d))
             except Exception as e:
                 self.fila.put(("rede", f"erro: {e}"))
@@ -270,6 +277,11 @@ class Rede(threading.Thread):
                 if self.tela is not None:
                     self.fila.put(("quadro", self.tela.copy()))
                 i += 1
+            elif c == ord("P") and n - i >= 33:
+                # O Cardputer aceitou este PC: a chave para entrar depois pela rede local ou
+                # pelo cabo USB, sem o pop-up.
+                self.fila.put(("chave", m[i + 1:i + 33].hex()))
+                i += 33
             else:
                 break
 
@@ -322,7 +334,7 @@ def _mouse(flags: int, dados: int = 0) -> _INPUT:
 
 KEYUP, UNICODE, EXTENDED = 0x2, 0x4, 0x1
 ESTENDIDAS = {0x25, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x2D}
-BOTOES = {1: (0x2, 0x4), 2: (0x8, 0x10)}  # esquerdo, direito: (aperta, solta)
+BOTOES = {1: (0x2, 0x4), 2: (0x8, 0x10), 3: (0x20, 0x40)}  # esquerdo, direito, rodinha: (aperta, solta)
 
 
 class _DEVMODEW(ctypes.Structure):
@@ -382,18 +394,18 @@ class Compartilhamento:
 
     ESPERA_MAX = 60  # segundos sem nada do Cardputer: encerra e devolve a tela do PC
     MANTER = 5       # manda um quadro pelo menos a cada 5 s, para o Cardputer responder
+    ESPERA_MODO = 3  # segundos à espera do 'E'; sem ele (Aurium antigo), manda a tela
+    SOLTAR = 6       # só teclado e mouse: sem notícia por esse tempo, solta os botões
 
     def __init__(self, rede: Rede, ao_esgotar):
         self.rede = rede
         self.ao_esgotar = ao_esgotar
         self.zoom = 2               # 4x, com o ponteiro no meio (o Cardputer começa igual)
         self.visto_em = time.time() # última mensagem do Cardputer
+        self.so_entrada: bool | None = None  # 'E' do Cardputer: True = só teclado e mouse
+        self.modo_dito = threading.Event()
+        self.trava = threading.Lock()
         self.resolucao_trocada = False
-        dm = escolher_resolucao()
-        if dm is not None and trocar_resolucao(dm):
-            self.resolucao_trocada = True
-            time.sleep(1.0)  # o monitor leva um tempo para trocar
-        self.resolucao = f"{dm.dmPelsWidth}x{dm.dmPelsHeight}" if self.resolucao_trocada else ""
         self.liberado = True        # o Cardputer desenhou o último quadro ('A')
         self.enviado_em = 0.0
         self.ultimo = b""
@@ -403,13 +415,13 @@ class Compartilhamento:
         threading.Thread(target=self.laco, daemon=True).start()
 
     def encerrar(self) -> None:
-        if self.resolucao_trocada:
-            self.resolucao_trocada = False
-            voltar_resolucao()
-        self.parar = True
-        for b in list(self.segurando):  # não deixa botão preso
-            _enviar_entradas(_mouse(BOTOES[b][1]))
-        self.segurando.clear()
+        with self.trava:
+            self.parar = True
+            if self.resolucao_trocada:
+                self.resolucao_trocada = False
+                voltar_resolucao()
+        self.modo_dito.set()
+        self.soltar_botoes()  # não deixa botão preso
 
     # --- tela --------------------------------------------------------------------------
     def capturar(self) -> bytes:
@@ -446,7 +458,35 @@ class Compartilhamento:
                 return buf.getvalue()
         return buf.getvalue()
 
+    def so_teclado_e_mouse(self) -> None:
+        """Nada de captura nem de trocar a resolução: só vigia se o Cardputer continua ali."""
+        self.escala = 1080 / max(1080, user32.GetSystemMetrics(1))  # monitor maior, ponteiro mais rápido
+        while not self.parar:
+            calado = time.time() - self.visto_em
+            if calado > self.SOLTAR:
+                self.soltar_botoes()
+            if calado > self.ESPERA_MAX:
+                self.ao_esgotar()
+                return
+            time.sleep(0.5)
+
+    def soltar_botoes(self) -> None:
+        for b in list(self.segurando):
+            self.segurando.discard(b)
+            _enviar_entradas(_mouse(BOTOES[b][1]))
+
     def laco(self) -> None:
+        self.modo_dito.wait(self.ESPERA_MODO)
+        if self.so_entrada:
+            self.so_teclado_e_mouse()
+            return
+        dm = escolher_resolucao()
+        with self.trava:
+            if self.parar:
+                return
+            self.resolucao_trocada = dm is not None and trocar_resolucao(dm)
+        if self.resolucao_trocada:
+            time.sleep(1.0)  # o monitor leva um tempo para trocar
         while not self.parar:
             if not self.liberado and time.time() - self.enviado_em > 3:
                 self.liberado = True  # o 'A' se perdeu
@@ -478,6 +518,12 @@ class Compartilhamento:
         c = m[0]
         if c == ord("A"):
             self.liberado = True
+        elif c == ord("P"):  # o Cardputer mede a ida e volta da conexão
+            self.rede.mandar_bytes(m)
+        elif c == ord("E") and len(m) >= 2:
+            if not self.modo_dito.is_set():
+                self.so_entrada = m[1] == 1
+                self.modo_dito.set()
         elif c == ord("C") and len(m) >= 2:
             for ch in m[1:].decode("utf-8", "replace"):
                 _enviar_entradas(_tecla(scan=ord(ch), flags=UNICODE), _tecla(scan=ord(ch), flags=UNICODE | KEYUP))
@@ -543,12 +589,21 @@ class Visualizador:
         raiz.title(f"Aurium Remote - {titulo}")
         raiz.configure(bg=FUNDO)
         self.canvas = tk.Canvas(raiz, bg=FUNDO, highlightthickness=0)
-        self.canvas.pack()
+        self.ox = self.oy = 0         # canto do desenho no canvas (ele fica centralizado)
+        self.titulo = f"Aurium Remote - {titulo}"
+        self.maximizada = False
+        self.ajuste = None            # "after" do ajuste ao tamanho da janela
         self.rotulo = tk.Label(raiz, bg=FUNDO, fg="#cccccc", font=("Segoe UI", 10), anchor="w")
-        self.rotulo.pack(fill="x", padx=8, pady=(0, 6))
+        self.rotulo.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
+        self.canvas.pack(fill="both", expand=True)
         self.id_moldura = self.canvas.create_image(0, 0, anchor="nw")
         self.id_tela = self.canvas.create_image(0, 0, anchor="nw")
+        w, h = self.moldura_orig.size
+        self.canvas.config(width=round(w * self.escala), height=round(h * self.escala))
+        raiz.minsize(round(w * 0.5), round(h * 0.5))
         self.refazer_moldura()
+        # O desenho sempre ocupa a janela toda, sem distorcer (arrastando a borda ou maximizando).
+        self.canvas.bind("<Configure>", self.janela_mudou)
 
         # Controle: contagem por posição (o Fn pode vir da seta e do F1 ao mesmo tempo).
         self.apertadas: dict[tuple[int, int], int] = {}
@@ -646,7 +701,7 @@ class Visualizador:
 
     def clique_aperta(self, e: tk.Event) -> None:
         self.raiz.focus_set()
-        pos = tecla_em(e.x / self.escala, e.y / self.escala)
+        pos = tecla_em((e.x - self.ox) / self.escala, (e.y - self.oy) / self.escala)
         if pos is None:
             return
         if pos in PRESAS:
@@ -680,7 +735,8 @@ class Visualizador:
         x = TECLA_X0 + pos[0] * TECLA_PASSO
         y = TECLA_Y[pos[1]]
         self.marcas[pos] = self.canvas.create_rectangle(
-            round((x - 3) * e), round((y - 3) * e), round((x + TECLA_W + 3) * e), round((y + TECLA_H + 3) * e),
+            self.ox + round((x - 3) * e), self.oy + round((y - 3) * e),
+            self.ox + round((x + TECLA_W + 3) * e), self.oy + round((y + TECLA_H + 3) * e),
             outline=COR_APERTADA, width=max(2, round(2 * e)))
 
     def fechar(self) -> None:
@@ -689,7 +745,39 @@ class Visualizador:
         self.raiz.destroy()
 
     def mudar_escala(self, fator: float | None) -> None:
-        self.escala = self.escala_inicial if fator is None else max(0.6, min(5.0, self.escala * fator))
+        """Muda o tamanho da janela; o desenho acompanha (janela_mudou). None = tamanho real."""
+        if self.raiz.state() == "zoomed":
+            if fator is not None:
+                return  # maximizada, o desenho já ocupa tudo
+            self.raiz.state("normal")
+            self.raiz.update_idletasks()
+        w, h = self.moldura_orig.size
+        extra = self.rotulo.winfo_reqheight() + 6
+        e = self.escala_inicial if fator is None else max(0.6, self.escala * fator)
+        e = min(e, self.raiz.winfo_screenwidth() / w, (self.raiz.winfo_screenheight() - extra - 90) / h)
+        self.raiz.geometry(f"{round(w * e)}x{round(h * e) + extra}")
+
+    def janela_mudou(self, _=None) -> None:
+        if self.ajuste is None:  # junta os avisos de quem está arrastando a borda
+            self.ajuste = self.raiz.after(40, self.ajustar)
+
+    def ajustar(self) -> None:
+        self.ajuste = None
+        cheia = self.raiz.state() == "zoomed"
+        if cheia != self.maximizada:
+            self.maximizada = cheia
+            if cheia:  # maximizada: a linha de baixo some e o status vai para o título
+                self.rotulo.pack_forget()
+            else:
+                self.rotulo.pack(side="bottom", fill="x", padx=8, pady=(0, 6), before=self.canvas)
+            self.raiz.update_idletasks()
+        w, h = self.moldura_orig.size
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if cw < 50 or ch < 50:
+            return
+        self.escala = min(cw / w, ch / h)
+        self.ox = (cw - round(w * self.escala)) // 2
+        self.oy = (ch - round(h * self.escala)) // 2
         self.refazer_moldura()
 
     def refazer_moldura(self) -> None:
@@ -699,9 +787,9 @@ class Visualizador:
         fundo = Image.new("RGBA", tam, FUNDO)
         fundo.alpha_composite(self.moldura_orig.resize(tam, Image.Resampling.LANCZOS))
         self.img_moldura = ImageTk.PhotoImage(fundo.convert("RGB"))
-        self.canvas.config(width=tam[0], height=tam[1])
         self.canvas.itemconfig(self.id_moldura, image=self.img_moldura)
-        self.canvas.coords(self.id_tela, round(TELA_X * e), round(TELA_Y * e))
+        self.canvas.coords(self.id_moldura, self.ox, self.oy)
+        self.canvas.coords(self.id_tela, self.ox + round(TELA_X * e), self.oy + round(TELA_Y * e))
         self.desenhar_tela()
         self.atualizar_rotulo()
         for p in list(getattr(self, "marcas", {})):  # redesenha as marcas das teclas no tamanho novo
@@ -724,6 +812,7 @@ class Visualizador:
         partes.append(f"tela ~{diag:.1f}\" (roda do mouse muda, Home volta)")
         partes.append("F1 fn · Alt/F2 opt · F3 alt")
         self.rotulo.config(text="   ·   ".join(p for p in partes if p))
+        self.raiz.title(self.titulo + (f" - {self.fps:.1f} quadros/s" if self.maximizada else ""))
 
     def quadro(self, tela: np.ndarray) -> None:
         self.tela = Image.fromarray(rgb565_para_rgb(tela), "RGB")
@@ -761,13 +850,14 @@ def ouvir_vizinhos(fila: queue.Queue) -> None:
         return  # a porta está ocupada (outro Aurium Remote aberto): fica sem a lista
     while True:
         try:
-            dados, _ = s.recvfrom(512)
+            dados, (ip, _) = s.recvfrom(512)
             d = json.loads(dados.decode("utf-8"))
         except (OSError, ValueError):
             continue
         ident, nome = str(d.get("id", "")), str(d.get("nome", ""))[:32]
+        lan = d.get("lan") if isinstance(d.get("lan"), int) else 0
         if d.get("aurium_remote") == 1 and len(ident) == 9 and ident.isdigit():
-            fila.put(("vizinho", ident, nome))
+            fila.put(("vizinho", ident, nome, ip, lan))
 
 
 # --- Cardputer no cabo USB, parado no modo de gravar firmware -------------------------------
@@ -785,8 +875,9 @@ def _esptool(porta: str, depois: str) -> bool:
         return False
 
 
-def _responde_shell(porta: str) -> bool | None:
-    """O Aurium está rodando e respondeu ao "ver"? None = a porta está ocupada."""
+def _responde_shell(porta: str) -> bool | tuple | None:
+    """O Aurium está rodando? (id, nome) se ele disse quem é, True se só respondeu, False se
+    ficou mudo, None se a porta está ocupada."""
     import serial
     sp = serial.Serial()
     sp.port, sp.baudrate, sp.timeout = porta, 115200, 0.2
@@ -797,12 +888,15 @@ def _responde_shell(porta: str) -> bool | None:
         return None
     try:
         sp.reset_input_buffer()
-        sp.write(b"\r\nver\r\n")
-        fim = time.time() + 1.5
+        sp.write(b"\r\nremote quem\r\n")
+        fim, lido = time.time() + 1.5, b""
         while time.time() < fim:
-            if sp.read(256):
-                return True
-        return False
+            lido += sp.read(256)
+            for linha in lido.split(b"\n"):
+                partes = linha.strip().decode("utf-8", "replace").split(" ", 2)
+                if len(partes) >= 2 and partes[0] == "aurium-remote" and len(partes[1]) == 9 and partes[1].isdigit():
+                    return partes[1], partes[2] if len(partes) > 2 else ""
+        return True if lido else False
     finally:
         sp.close()
 
@@ -825,14 +919,19 @@ def vigiar_usb(fila: queue.Queue) -> None:
         for p in list(vistas):
             if p not in portas:
                 del vistas[p]
+                fila.put(("usb_saiu", p))
         for p in portas:
             vistas.setdefault(p, agora)
         for p, quando in list(vistas.items()):
             if not quando or agora - quando < 3:  # espera o boot terminar
                 continue
+            if p in USB_OCUPADAS:
+                continue
             vistas[p] = 0
             r = _responde_shell(p)
-            if r is False and _esptool(p, "no_reset"):
+            if isinstance(r, tuple):
+                fila.put(("usb", p, r[0], r[1]))
+            elif r is False and _esptool(p, "no_reset"):
                 fila.put(("modo_gravar", p))
             elif r is False:
                 # Não respondeu a nada: limpa a linha do shell (o esptool mandou bytes).
@@ -843,6 +942,217 @@ def vigiar_usb(fila: queue.Queue) -> None:
                 except Exception:
                     pass
         time.sleep(2)
+
+
+USB_OCUPADAS: set[str] = set()  # portas com uma sessão local aberta (o vigia não mexe)
+
+
+# --- Sessão local (rede local ou cabo), só com a chave de um Cardputer que aceitou este PC -----
+PORTA_LAN = 41931
+
+
+def cobs_codificar(dados: bytes) -> bytes:
+    saida, bloco = bytearray(), bytearray()
+    for b in dados:
+        if b == 0:
+            saida.append(len(bloco) + 1); saida += bloco; bloco.clear()
+        else:
+            bloco.append(b)
+            if len(bloco) == 254:
+                saida.append(255); saida += bloco; bloco.clear()
+    saida.append(len(bloco) + 1); saida += bloco
+    return bytes(saida)
+
+
+def cobs_decodificar(dados: bytes) -> bytes | None:
+    saida, i, n = bytearray(), 0, len(dados)
+    while i < n:
+        code = dados[i]
+        i += 1
+        if code == 0 or i + code - 1 > n:
+            return None
+        saida += dados[i:i + code - 1]
+        i += code - 1
+        if code < 255 and i < n:
+            saida.append(0)
+    return bytes(saida)
+
+
+def pacote(opcode: int, dados: bytes, fin: bool = True) -> bytes:
+    corpo = bytes([opcode | (0x80 if fin else 0)]) + dados
+    corpo += struct.pack("<I", zlib.crc32(corpo) & 0xFFFFFFFF)
+    return b"\x00" + cobs_codificar(corpo) + b"\x00"
+
+
+class SessaoLocal(threading.Thread):
+    """Vê e controla um Cardputer autorizado pela rede local (TCP) ou pelo cabo (serial)."""
+
+    def __init__(self, fila: queue.Queue, cfg: dict, m5: str, chave: str | None, lan: tuple | None = None,
+                 usb: str | None = None):
+        super().__init__(daemon=True)
+        # Sem chave só pelo cabo: o Cardputer pergunta no pop-up e, aceito, manda a chave ('P').
+        self.fila, self.cfg, self.m5 = fila, cfg, m5
+        self.chave = bytes.fromhex(chave) if chave else None
+        self.lan, self.usb = lan, usb
+        self.tela: np.ndarray | None = None
+        self.nome = ""
+        self.parar = False
+        self.trava = threading.Lock()
+        self.conn = None
+        self.aberta = False
+        self.pediu_x = 0.0
+
+    @property
+    def caminho(self) -> str:
+        return "cabo USB" if self.usb else "rede local"
+
+    # envio (de qualquer thread)
+    def _escrever(self, b: bytes) -> None:
+        with self.trava:
+            if self.conn is None:
+                return
+            try:
+                if self.usb:
+                    self.conn.write(b)
+                else:
+                    self.conn.sendall(b)
+            except Exception:
+                self.parar = True
+
+    def mandar_bytes(self, b: bytes) -> None:
+        self._escrever(pacote(0x2, b))
+
+    def mandar_json(self, d: dict) -> None:
+        self._escrever(pacote(0x1, json.dumps(d).encode()))
+
+    def fechar(self) -> None:
+        if self.aberta:
+            self.mandar_json({"t": "fim"})
+        self.parar = True
+
+    def _ler(self) -> bytes:
+        if self.usb:
+            return self.conn.read(4096)
+        try:
+            b = self.conn.recv(65536)
+        except socket.timeout:
+            return b""
+        if not b:
+            raise ConnectionError("o Cardputer fechou a conexão")
+        return b
+
+    def run(self) -> None:
+        motivo = "encerrada"
+        try:
+            if self.usb:
+                import serial
+                sp = serial.Serial()
+                sp.port, sp.baudrate, sp.timeout = self.usb, 115200, 0.05
+                sp.dtr = sp.rts = False
+                USB_OCUPADAS.add(self.usb)
+                sp.open()
+                self.conn = sp
+                sp.write(b"\r\nremote usb\r\n")
+            else:
+                c = socket.create_connection(self.lan, timeout=4)
+                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                c.settimeout(0.05)
+                self.conn = c
+            motivo = self._laco()
+        except Exception as e:
+            motivo = str(e) or e.__class__.__name__
+        finally:
+            with self.trava:
+                try:
+                    if self.conn is not None:
+                        self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+            if self.usb:
+                USB_OCUPADAS.discard(self.usb)
+            self.fila.put(("local_fim", self, motivo))
+
+    def _laco(self) -> str:
+        buf = bytearray()
+        msg, msg_op = bytearray(), 0
+        nonce_p = secrets.token_hex(16)
+        nonce_a = ""
+        prazo = time.time() + 6
+        visto = enviado = time.time()
+        while not self.parar:
+            agora = time.time()
+            if not self.aberta and agora > prazo:
+                return "o Cardputer não respondeu"
+            if self.aberta and agora - visto > 8:
+                return "o Cardputer parou de responder"
+            if self.aberta and agora - enviado > 2:
+                self._escrever(pacote(0x1, b"ping"))
+                enviado = agora
+            buf += self._ler()
+            while b"\x00" in buf:
+                cru, _, resto = bytes(buf).partition(b"\x00")
+                buf = bytearray(resto)
+                if not cru:
+                    continue
+                p = cobs_decodificar(cru)
+                if p is None or len(p) < 5 or zlib.crc32(p[:-4]) & 0xFFFFFFFF != struct.unpack("<I", p[-4:])[0]:
+                    # Pedaço perdido (na serial, um log do sistema no meio): pede a tela de novo.
+                    if self.aberta and len(cru) > 40 and agora - self.pediu_x > 1:
+                        self.pediu_x = agora
+                        self.mandar_bytes(b"X")
+                    continue
+                visto = agora
+                op, fin, dados = p[0] & 0x0F, bool(p[0] & 0x80), p[1:-4]
+                if op in (1, 2):
+                    msg, msg_op = bytearray(dados), op
+                elif op == 0:
+                    msg += dados
+                else:
+                    continue
+                if not fin:
+                    continue
+                if msg_op == 2:
+                    if self.aberta:
+                        Rede.binario(self, bytes(msg))  # mesma tela que pela internet
+                    continue
+                if bytes(msg) in (b"ping", b"pong"):
+                    continue
+                try:
+                    d = json.loads(bytes(msg))
+                except ValueError:
+                    continue
+                t = d.get("t")
+                if t == "aurium" and not self.aberta:
+                    if d.get("id") != self.m5:
+                        return "outro aparelho respondeu"
+                    nonce_a = str(d.get("n", ""))
+                    self.nome = str(d.get("nome", ""))[:32]
+                    h = hmac.new(self.chave, ("pc" + nonce_a + nonce_p).encode(), hashlib.sha256).hexdigest() \
+                        if self.chave else ""
+                    self.mandar_json({"t": "auth", "id": self.cfg["id"], "n": nonce_p, "h": h,
+                                      "nome": os.environ.get("COMPUTERNAME", "PC")[:32]})
+                elif t == "esperando" and not self.aberta:
+                    prazo = time.time() + 65  # a pessoa decide no pop-up do Cardputer
+                    self.fila.put(("local_esperando", self))
+                elif t == "ok" and not self.aberta and nonce_a:
+                    h = hmac.new(self.chave, ("m5" + nonce_p + nonce_a).encode(), hashlib.sha256).hexdigest() \
+                        if self.chave else ""
+                    if self.chave and not hmac.compare_digest(h, str(d.get("h", ""))):
+                        return "o Cardputer não provou quem é"
+                    self.aberta = True
+                    self.fila.put(("local_aberta", self))
+                elif t == "erro":
+                    if d.get("motivo") == "recusado":
+                        return "recusado no Cardputer"
+                    if d.get("motivo") == "nao_autorizado":
+                        self.fila.put(("desautorizado", self.m5))
+                        return "este PC não está mais autorizado"
+                    return str(d.get("motivo", "erro"))
+                elif t == "fim":
+                    self.aberta = False
+                    return "encerrada no Cardputer"
+        return "encerrada"
 
 
 def ligar_cardputer(porta: str) -> bool:
@@ -858,8 +1168,12 @@ class Principal:
         self.rede = Rede(url, self.cfg, self.fila)
         self.visor: Visualizador | None = None
         self.sessao_com = ""
+        self.compartilhando: Compartilhamento | None = None
         self.compartilhado: tk.Toplevel | None = None  # aviso "este PC está sendo controlado"
-        self.vizinhos: dict[str, tuple[str, float]] = {}  # Cardputers da rede: id -> (nome, visto em)
+        self.vizinhos: dict[str, tuple[str, float, str, int]] = {}  # rede: id -> (nome, visto em, ip, porta)
+        self.usb: dict[str, tuple[str, str]] = {}                   # cabo: porta -> (id, nome)
+        self.local: SessaoLocal | None = None
+        self.conectar_usb = ""  # porta: conectar assim que o Aurium subir
         self.ja_ofereci: set[str] = set()                  # já perguntei se quer conectar
         self.perguntando = False
 
@@ -896,7 +1210,7 @@ class Principal:
         self.status.pack(fill="x", padx=42)
 
         # Na sua rede
-        self.titulo_rede = tk.Label(raiz, text="Na sua rede", bg="#F4F4F4", fg=AZUL, font=("Segoe UI Semibold", 12), anchor="w")
+        self.titulo_rede = tk.Label(raiz, text="Perto de você", bg="#F4F4F4", fg=AZUL, font=("Segoe UI Semibold", 12), anchor="w")
         self.rede_local = tk.Frame(raiz, bg="#F4F4F4")
         self.marca_rede = tk.Frame(raiz, bg="#F4F4F4")  # lugar da seção (aparece só com algum Cardputer)
         self.marca_rede.pack(fill="x")
@@ -938,31 +1252,49 @@ class Principal:
 
     # --- Cardputers na mesma rede -----------------------------------------------------------
 
+    def perto(self) -> dict[str, dict]:
+        """Os Cardputers na rede local e no cabo: id -> {nome, lan, usb}."""
+        r: dict[str, dict] = {}
+        for ident, (nome, _, ip, porta) in self.vizinhos.items():
+            r[ident] = {"nome": nome, "lan": (ip, porta) if porta else None, "usb": None}
+        for porta, (ident, nome) in self.usb.items():
+            e = r.setdefault(ident, {"nome": nome, "lan": None, "usb": None})
+            e["usb"] = porta
+            e["nome"] = e["nome"] or nome
+        return r
+
     def desenhar_vizinhos(self) -> None:
         for w in self.rede_local.winfo_children():
             w.destroy()
-        if not self.vizinhos:
+        perto = self.perto()
+        if not perto:
             self.titulo_rede.pack_forget()
             self.rede_local.pack_forget()
             return
         if not self.titulo_rede.winfo_ismapped():
             self.titulo_rede.pack(in_=self.marca_rede, fill="x", padx=40, pady=(18, 2))
             self.rede_local.pack(in_=self.marca_rede, fill="x", padx=40, pady=(4, 0))
-        for ident, (nome, _) in sorted(self.vizinhos.items()):
+        for ident, e in sorted(perto.items()):
+            autorizado = ident in self.cfg["chaves"]
+            onde = " · ".join(x for x in ("cabo USB" if e["usb"] else "", "Wi-Fi" if ident in self.vizinhos else "") if x)
             linha = tk.Frame(self.rede_local, bg="#FFFFFF", highlightthickness=1, highlightbackground="#DDDDDD")
             linha.pack(fill="x", pady=2)
             tk.Label(linha, text="●", bg="#FFFFFF", fg="#2E9E44", font=("Segoe UI", 10)).pack(side="left", padx=(10, 4), pady=6)
-            tk.Label(linha, text=nome or "Cardputer", bg="#FFFFFF", fg="#333333", font=("Segoe UI Semibold", 11)).pack(side="left")
-            tk.Label(linha, text=formatar_id(ident), bg="#FFFFFF", fg="#888888", font=("Segoe UI", 10)).pack(side="left", padx=10)
-            tk.Button(linha, text="Conectar", command=lambda i=ident: self.conectar(i), bg=AZUL, fg="white", relief="flat",
-                      activebackground="#007090", activeforeground="white", font=("Segoe UI Semibold", 9),
-                      padx=10, cursor="hand2").pack(side="right", padx=8, pady=4)
+            tk.Label(linha, text=e["nome"] or "Cardputer", bg="#FFFFFF", fg="#333333", font=("Segoe UI Semibold", 11)).pack(side="left")
+            tk.Label(linha, text=f"{formatar_id(ident)}   {onde}", bg="#FFFFFF", fg="#888888", font=("Segoe UI", 10)).pack(side="left", padx=10)
+            direto = e["usb"] or (autorizado and e["lan"])
+            tk.Button(linha, text="Conectar" if direto else "Pedir acesso", command=lambda i=ident: self.conectar(i),
+                      bg=AZUL, fg="white", relief="flat", activebackground="#007090", activeforeground="white",
+                      font=("Segoe UI Semibold", 9), padx=10, cursor="hand2").pack(side="right", padx=8, pady=4)
+            if not direto:
+                tk.Label(linha, text="na primeira vez o Cardputer aceita", bg="#FFFFFF", fg="#AAAAAA", font=("Segoe UI", 9)).pack(side="right")
 
-    def vizinho(self, ident: str, nome: str) -> None:
+    def vizinho(self, ident: str, nome: str, ip: str = "", porta: int = 0) -> None:
         if ident == self.cfg["id"]:
             return
-        novo = ident not in self.vizinhos or self.vizinhos[ident][0] != nome
-        self.vizinhos[ident] = (nome, time.time())
+        antes = self.vizinhos.get(ident)
+        novo = antes is None or antes[0] != nome or antes[3] != porta
+        self.vizinhos[ident] = (nome, time.time(), ip, porta)
         if novo:
             self.desenhar_vizinhos()
         if ident in self.ja_ofereci or self.visor or self.compartilhado or self.perguntando:
@@ -982,7 +1314,7 @@ class Principal:
 
     def podar_vizinhos(self) -> None:
         agora = time.time()
-        velhos = [i for i, (_, t) in self.vizinhos.items() if agora - t > 8]
+        velhos = [i for i, (_, t, _, _) in self.vizinhos.items() if agora - t > 8]
         for i in velhos:
             del self.vizinhos[i]
         if velhos:
@@ -1004,6 +1336,8 @@ class Principal:
             return
         self.dizer(f"Ligando o Cardputer em {porta}…")
 
+        self.conectar_usb = porta
+
         def ligar():
             ok = ligar_cardputer(porta)
             self.fila.put(("ligado_usb", porta, ok))
@@ -1023,11 +1357,19 @@ class Principal:
         if len(alvo) != 9:
             self.dizer("Digite os 9 números do ID do Cardputer.", "#B00020")
             return
-        if self.visor:
+        if self.visor or self.local:
             self.dizer("Feche a sessão aberta antes de abrir outra.", "#B00020")
             return
         self.caixa.delete(0, "end")
         self.caixa.insert(0, formatar_id(alvo))
+        # Já autorizado e perto (cabo ou rede local): entra direto, sem o servidor e sem o pop-up.
+        e = self.perto().get(alvo)
+        chave = self.cfg["chaves"].get(alvo)
+        if e and (e["usb"] or (chave and e["lan"])):
+            self.local = SessaoLocal(self.fila, self.cfg, alvo, chave, lan=None if e["usb"] else e["lan"], usb=e["usb"])
+            self.dizer(f"Conectando pelo {self.local.caminho}…")
+            self.local.start()
+            return
         self.dizer(f"Pedindo acesso a {formatar_id(alvo)}… aceite no Cardputer.")
         self.rede.mandar_json({"t": "pedir", "para": alvo})
 
@@ -1041,7 +1383,7 @@ class Principal:
 
     def comecar_compartilhar(self, d: dict) -> None:
         nome = d.get("nome") or "Cardputer"
-        self.rede.compartilhar = Compartilhamento(self.rede, lambda: self.fila.put(("esgotado",)))
+        self.compartilhando = d["_c"]
         self.dizer(f"Este PC está sendo controlado por {nome} ({formatar_id(d.get('com', ''))}).", "#B00020")
         w = self.compartilhado = tk.Toplevel(self.raiz)
         w.title("Aurium Remote")
@@ -1054,6 +1396,7 @@ class Principal:
         w.protocol("WM_DELETE_WINDOW", self.encerrar_compartilhar)
         w.update_idletasks()
         w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_width()) // 2}+8")
+        self.raiz.iconify()  # a janela sai da frente; o aviso vermelho continua na tela
 
     def encerrar_compartilhar(self) -> None:
         self.rede.mandar_json({"t": "fim"})
@@ -1061,13 +1404,20 @@ class Principal:
         self.dizer("Sessão encerrada.")
 
     def parar_compartilhar(self) -> None:
-        c = self.rede.compartilhar
+        c = self.compartilhando
         if c is not None:
-            self.rede.compartilhar = None
+            self.compartilhando = None
+            if self.rede.compartilhar is c:
+                self.rede.compartilhar = None
             c.encerrar()
         if self.compartilhado is not None:
             self.compartilhado.destroy()
             self.compartilhado = None
+
+    def fechar_local(self) -> None:
+        if self.local:
+            self.local.fechar()
+        self.visor = None
 
     def fechar_sessao(self) -> None:
         self.rede.mandar_json({"t": "fim"})
@@ -1089,7 +1439,45 @@ class Principal:
                         self.visor = None
                     self.parar_compartilhar()
                 elif tipo == "vizinho":  # pela after: a pergunta não segura a fila
-                    self.raiz.after(0, self.vizinho, resto[0], resto[1])
+                    self.raiz.after(0, self.vizinho, *resto)
+                elif tipo == "usb":
+                    self.usb[resto[0]] = (resto[1], resto[2])
+                    self.desenhar_vizinhos()
+                    if self.conectar_usb == resto[0]:  # acabou de ligar pelo "Deseja ligar o M5?"
+                        self.conectar_usb = ""
+                        self.conectar(resto[1])
+                elif tipo == "local_esperando":
+                    self.dizer("Aceite o pedido no Cardputer (pop-up na tela dele).")
+                elif tipo == "usb_saiu":
+                    if self.usb.pop(resto[0], None):
+                        self.desenhar_vizinhos()
+                elif tipo == "chave":
+                    dono = self.local.m5 if self.local else self.sessao_com
+                    if dono:
+                        self.cfg["chaves"][dono] = resto[0]
+                        salvar_config(self.cfg)
+                        self.desenhar_vizinhos()
+                elif tipo == "desautorizado":
+                    if self.cfg["chaves"].pop(resto[0], None):
+                        salvar_config(self.cfg)
+                    self.raiz.after(0, self.dizer, "Este PC não está mais autorizado nesse Cardputer. Use Pedir acesso.", "#B00020")
+                elif tipo == "local_aberta":
+                    s = resto[0]
+                    if s is self.local:
+                        nome = s.nome or "Cardputer"
+                        self.lembrar(s.m5, nome)
+                        self.dizer(f"Em sessão com {nome} ({formatar_id(s.m5)}) pelo {s.caminho}.", "#2E7D32")
+                        self.visor = Visualizador(self.raiz, f"{nome} ({formatar_id(s.m5)}) · {s.caminho}",
+                                                  s.mandar_bytes, self.fechar_local)
+                elif tipo == "local_fim":
+                    s, motivo = resto
+                    if s is self.local:
+                        self.local = None
+                        if self.visor:
+                            self.visor.raiz.destroy()
+                            self.visor = None
+                        self.dizer(f"Sessão pelo {s.caminho} encerrada ({motivo}).")
+                        self.desenhar_vizinhos()
                 elif tipo == "modo_gravar":
                     self.raiz.after(0, self.modo_gravar, resto[0])
                 elif tipo == "ligado_usb":
@@ -1098,7 +1486,7 @@ class Principal:
                     else:
                         self.dizer(f"Não consegui ligar o Cardputer em {resto[0]}. Desligue e ligue pela chave.", "#B00020")
                 elif tipo == "esgotado":
-                    if self.rede.compartilhar is not None:
+                    if self.compartilhando is not None:
                         self.rede.mandar_json({"t": "fim"})
                         self.parar_compartilhar()
                         self.dizer("O Cardputer parou de responder por 1 minuto: sessão encerrada.")

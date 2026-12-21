@@ -1,16 +1,20 @@
 #include "app_remote.h"
 
 #include <Arduino.h>
+#include "../core/arquivos.h"
 #include "../core/config.h"
+#include "../core/drives.h"
 #include "../core/idioma.h"
 #include "../core/m5remote.h"
 #include "../core/sistema.h"
+#include "../core/tarefas.h"
 #include "../core/wifi.h"
 #include "../hal/hal.h"
 #include "../hal/teclado.h"
 #include "barra.h"
 #include "campo.h"
 #include "popup.h"
+#include "remote_controle.h"
 #include "seletor.h"
 #include "texto.h"
 
@@ -128,32 +132,7 @@ const char* motivoTexto(const char* m) {
     return L("Não foi possível conectar a esse ID.", "Could not connect to that ID.", "No se pudo conectar a ese ID.");
 }
 
-// Entradas para o PC (core/m5remote.h). Teclas do Windows (VK_*).
-constexpr uint8_t VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, VK_LEFT = 0x25, VK_UP = 0x26,
-                  VK_RIGHT = 0x27, VK_DOWN = 0x28;
-
-void mandarTecla(uint8_t vk, bool ctrl = false, bool alt = false) {
-    const uint8_t m[4] = {'V', vk, (uint8_t)ctrl, (uint8_t)alt};
-    m5remote::mandarEntrada(m, 4);
-}
-
-void mandarTexto(char c) {
-    const uint8_t m[2] = {'C', (uint8_t)c};
-    m5remote::mandarEntrada(m, 2);
-}
-
-void mandarMouse(int dx, int dy) {
-    const int16_t x = dx, y = dy;
-    uint8_t m[5] = {'M'};
-    memcpy(m + 1, &x, 2);
-    memcpy(m + 3, &y, 2);
-    m5remote::mandarEntrada(m, 5);
-}
-
-void mandarBotao(uint8_t botao, uint8_t acao) {  // botão 1 esquerdo, 2 direito; ação 0 solta, 1 aperta, 2 clique, 3 duplo
-    const uint8_t m[3] = {'B', botao, acao};
-    m5remote::mandarEntrada(m, 3);
-}
+using namespace remote_controle;  // as entradas para o PC
 
 void aviso(const char* s) {  // faixa escura no alto, por cima da imagem (o próximo quadro apaga)
     auto& t = hal::tela();
@@ -223,31 +202,24 @@ bool visualizar() {
                 aviso(textoAviso);
                 continue;
             }
-            if (ev.tipo == teclado::Tipo::MenuOpcoes) {
-                if (modoMouse) mandarBotao(2, 2);
-                else mandarTecla(VK_RETURN);
-                continue;
-            }
-            // Setas: no modo mouse também sem o Fn (; . , /).
+            if (!modoMouse) { digitar(ev); continue; }
+            if (ev.tipo == teclado::Tipo::MenuOpcoes) { mandarBotao(2, 2); continue; }
+            // Setas com ou sem o Fn (; . , /).
             int dx = 0, dy = 0;
-            uint8_t vk = 0;
             switch (ev.tecla) {
-                case Tecla::Cima: dy = -1; vk = VK_UP; break;
-                case Tecla::Baixo: dy = 1; vk = VK_DOWN; break;
-                case Tecla::Esquerda: dx = -1; vk = VK_LEFT; break;
-                case Tecla::Direita: dx = 1; vk = VK_RIGHT; break;
+                case Tecla::Cima: dy = -1; break;
+                case Tecla::Baixo: dy = 1; break;
+                case Tecla::Esquerda: dx = -1; break;
+                case Tecla::Direita: dx = 1; break;
                 case Tecla::Caractere:
-                    if (modoMouse) {
-                        if (ev.c == ';') dy = -1;
-                        else if (ev.c == '.') dy = 1;
-                        else if (ev.c == ',') dx = -1;
-                        else if (ev.c == '/') dx = 1;
-                    }
+                    if (ev.c == ';') dy = -1;
+                    else if (ev.c == '.') dy = 1;
+                    else if (ev.c == ',') dx = -1;
+                    else if (ev.c == '/') dx = 1;
                     break;
                 default: break;
             }
             if (dx || dy) {
-                if (!modoMouse) { mandarTecla(vk); continue; }
                 passos = ev.repeticao ? passos + 1 : 0;
                 // Começa fino (2 px) e acelera segurando, até 32 px por repetição.
                 const int passo = passos < 2 ? 2 : passos < 12 ? 2 + passos * 2 : 32;
@@ -255,42 +227,37 @@ bool visualizar() {
                 continue;
             }
             switch (ev.tecla) {
-                case Tecla::Enter: if (modoMouse) mandarBotao(1, 2); else mandarTecla(VK_RETURN); continue;
-                case Tecla::Espaco: if (modoMouse) mandarBotao(1, 3); else mandarTexto(' '); continue;
-                case Tecla::Del: mandarTecla(VK_BACK); continue;
-                case Tecla::Tab: mandarTecla(VK_TAB, ev.ctrl, ev.alt); continue;
-                case Tecla::Esc: mandarTecla(VK_ESCAPE); continue;
+                case Tecla::Enter: mandarBotao(1, 2); continue;
+                case Tecla::Espaco: mandarBotao(1, 3); continue;
+                case Tecla::Del:
+                case Tecla::Tab:
+                case Tecla::Esc: digitar(ev); continue;
                 default: break;
             }
             if (ev.tecla != Tecla::Caractere) continue;
-            if (modoMouse) {
-                const char c = ev.c | 0x20;  // minúscula
-                if (c == 'g') { segurando = !segurando; mandarBotao(1, segurando ? 1 : 0);
-                    textoAviso = segurando ? L("Segurando", "Holding", "Manteniendo") : L("Mouse", "Mouse", "Ratón");
-                    avisoAte = millis() + 1500; aviso(textoAviso); }
-                else if (c == 'w' || c == 's') { const uint8_t m[2] = {'W', (uint8_t)(int8_t)(c == 'w' ? 1 : -1)}; m5remote::mandarEntrada(m, 2); }
-                else if (ev.c == '=' || ev.c == '+' || ev.c == '-' || ev.c == '_') {
-                    zoom += (ev.c == '-' || ev.c == '_') ? -1 : 1;
-                    zoom = zoom < 0 ? 0 : zoom > 3 ? 3 : zoom;
-                    const uint8_t m[2] = {'Z', (uint8_t)zoom};
-                    m5remote::mandarEntrada(m, 2);
-                    static const char* const NOMES[] = {"1x", "2x", "4x", "8x"};
-                    textoAviso = NOMES[zoom];
-                    avisoAte = millis() + 1200;
-                    aviso(textoAviso);
-                } else if (ev.ehEsc()) mandarTecla(VK_ESCAPE);
-                continue;
-            }
-            if (ev.ctrl || ev.alt) {
-                char c = ev.c;
-                if (c >= 'a' && c <= 'z') c -= 32;
-                mandarTecla((uint8_t)c, ev.ctrl, ev.alt);
-            } else {
-                mandarTexto(ev.c);
+            const char c = ev.c | 0x20;  // minúscula
+            if (c == 'g') {
+                segurando = !segurando;
+                mandarBotao(1, segurando ? 1 : 0);
+                textoAviso = segurando ? L("Segurando", "Holding", "Manteniendo") : L("Mouse", "Mouse", "Ratón");
+                avisoAte = millis() + 1500;
+                aviso(textoAviso);
+            } else if (c == 'w' || c == 's') {
+                mandarRolagem(c == 'w' ? 1 : -1);
+            } else if (ev.c == '=' || ev.c == '+' || ev.c == '-' || ev.c == '_') {
+                zoom += (ev.c == '-' || ev.c == '_') ? -1 : 1;
+                zoom = zoom < 0 ? 0 : zoom > 3 ? 3 : zoom;
+                const uint8_t m[2] = {'Z', (uint8_t)zoom};
+                m5remote::mandarEntrada(m, 2);
+                static const char* const NOMES[] = {"1x", "2x", "4x", "8x"};
+                textoAviso = NOMES[zoom];
+                avisoAte = millis() + 1200;
+                aviso(textoAviso);
+            } else if (ev.ehEsc()) {
+                mandarTecla(0x1B);
             }
         }
     }
-    if (segurando) segurando = false;
     return bloquear;
 }
 
@@ -301,6 +268,23 @@ Tecla seta(const teclado::Evento& ev) {
         if (ev.c == '.' || ev.c == '>') return Tecla::Baixo;
     }
     return ev.tecla;
+}
+
+// Como uma tela de dentro do app terminou.
+enum class Sub { Voltar, Minimizar, Bloquear };
+
+const char* nomeSessao() { return m5remote::sessaoNome()[0] ? m5remote::sessaoNome() : m5remote::sessaoCom(); }
+
+// Sessão de teclado e mouse (também ao reabrir o app minimizado no meio dela).
+Sub controlar() {
+    switch (remote_controle::executar()) {
+        case remote_controle::Fim::Bloquear: return Sub::Bloquear;
+        case remote_controle::Fim::Minimizar: return Sub::Minimizar;
+        default: break;
+    }
+    popup::mostrar(popup::Categoria::Info, L("Teclado e mouse", "Keyboard and mouse", "Teclado y ratón"),
+                   L("Sessão encerrada.", "Session ended.", "Sesión terminada."));
+    return Sub::Voltar;
 }
 
 // Corta o texto com "…" para caber em `larg` pixels.
@@ -317,15 +301,60 @@ void cortar(Fonte f, const char* in, char* out, size_t tam, int larg) {
     }
 }
 
-// Pede o acesso ao PC `id`, espera ele aceitar e mostra a tela. 1 = pediram para bloquear,
-// 0 = voltar para a escolha do PC.
-int conectarPc(const char* id, const Fundo& f) {
-    if (!m5remote::pedir(id)) {
-        popup::mostrar(popup::Categoria::Erro, L("Acessar um PC", "Access a PC", "Acceder a un PC"), motivoTexto(""));
-        return 0;
+// O que fazer com o PC: ver a tela dele ou só usar este aparelho como teclado e mouse.
+// 0 = a tela, 1 = teclado e mouse, -1 = voltar, -2 = minimizar, -3 = bloquear.
+int perguntarModo() {
+    constexpr int XL = 24, Y0 = 68, PASSO = 21;
+    const Fundo f = Fundo::cor(corFundo());
+    static int sel = 0;  // lembra a última escolha
+    auto desenharItens = [&]() {
+        const char* const itens[2] = {
+            L("Acessar a tela do PC", "Access the PC screen", "Acceder a la pantalla del PC"),
+            L("Controlar mouse e teclado", "Control mouse and keyboard", "Controlar ratón y teclado")};
+        for (int i = 0; i < 2; i++) {
+            texto::desenhar(f, Fonte::R14, itens[i], XL, Y0 + i * PASSO, corTexto());
+            seletor::desenhar(XL, Y0 + i * PASSO, Fonte::R14, i == sel, corFundo());
+        }
+    };
+    hal::tela().fillRect(0, 15, 240, 120, corFundo());
+    texto::desenhar(f, Fonte::R18, L("Acessar um PC", "Access a PC", "Acceder a un PC"), X, Y_TITULO - 2, corTexto());
+    texto::desenhar(f, Fonte::R12, L("O que você quer fazer?", "What do you want to do?", "¿Qué quieres hacer?"), X, 45, corValor());
+    texto::desenhar(f, Fonte::R12, L("Enter escolhe · Esc volta", "Enter chooses · Esc goes back", "Enter elige · Esc vuelve"), X, 118, corValor());
+    desenharItens();
+    for (;;) {
+        sistema::tick();
+        if (sistema::bloqueioPendente()) return -3;
+        barra::atualizar();
+        teclado::Evento ev;
+        while (teclado::proximo(ev)) {
+            if (ev.tipo == teclado::Tipo::Atalho) {
+                if (ev.c == 'l') return -3;
+                if (ev.c == 'h') return -2;
+                if (ev.c == 'q') return -1;
+                continue;
+            }
+            if (ev.tipo != teclado::Tipo::Tecla) continue;
+            if (ev.ehEsc() || ev.tecla == Tecla::Del) return -1;
+            const Tecla t = seta(ev);
+            if (t == Tecla::Enter) return sel;
+            if (t == Tecla::Cima || t == Tecla::Baixo || t == Tecla::Tab) {
+                sel = t == Tecla::Cima ? 0 : t == Tecla::Baixo ? 1 : !sel;
+                desenharItens();
+            }
+        }
     }
-    hal::tela().fillRect(0, 70, 240, 65, corFundo());
-    texto::desenhar(f, Fonte::R12, L("Esperando o PC aceitar… (Esc cancela)", "Waiting for the PC to accept… (Esc cancels)", "Esperando que el PC acepte… (Esc cancela)"), X, 100, corTexto());
+}
+
+// Pergunta o que fazer, pede o acesso ao PC `id`, espera ele aceitar e abre a tela da sessão.
+Sub conectarPc(const char* id, const Fundo& f) {
+    const int modo = perguntarModo();
+    if (modo < 0) return modo == -3 ? Sub::Bloquear : modo == -2 ? Sub::Minimizar : Sub::Voltar;
+    if (!m5remote::pedir(id, modo == 1)) {
+        popup::mostrar(popup::Categoria::Erro, L("Acessar um PC", "Access a PC", "Acceder a un PC"), motivoTexto(""));
+        return Sub::Voltar;
+    }
+    hal::tela().fillRect(0, 40, 240, 95, corFundo());
+    texto::desenhar(f, Fonte::R12, L("Esperando o PC aceitar… (Esc cancela)", "Waiting for the PC to accept… (Esc cancels)", "Esperando que el PC acepte… (Esc cancela)"), X, 70, corTexto());
     while (m5remote::estado() == Estado::Pedindo) {
         sistema::tick();
         barra::atualizar();
@@ -334,23 +363,23 @@ int conectarPc(const char* id, const Fundo& f) {
             if (e2.tipo == teclado::Tipo::Tecla && (e2.ehEsc() || e2.tecla == Tecla::Del)) m5remote::encerrarSessao();
     }
     if (m5remote::estado() == Estado::Vendo) {
-        if (visualizar()) return 1;
+        if (m5remote::soEntrada()) return controlar();
+        if (visualizar()) return Sub::Bloquear;
         popup::mostrar(popup::Categoria::Info, L("Acessar um PC", "Access a PC", "Acceder a un PC"),
                        L("Sessão encerrada.", "Session ended.", "Sesión terminada."));
-        return 0;
+        return Sub::Voltar;
     }
     const char* m = m5remote::resultadoPedido();
     if (m[0]) popup::mostrar(popup::Categoria::Erro, L("Acessar um PC", "Access a PC", "Acceder a un PC"), motivoTexto(m));
-    return 0;
+    return Sub::Voltar;
 }
 
 // Escolher o PC: a caixa para um ID novo e, embaixo, os PCs que já se conectaram.
-// true = pediram para bloquear.
-bool acessarPc() {
+Sub acessarPc() {
     if (m5remote::estado() != Estado::Pronto) {
         popup::mostrar(popup::Categoria::Erro, L("Acessar um PC", "Access a PC", "Acceder a un PC"),
                        L("Espere aparecer \"Pronto\" (conectado ao servidor).", "Wait for \"Ready\" (connected to the server).", "Espera a que aparezca \"Listo\" (conectado al servidor)."));
-        return false;
+        return Sub::Voltar;
     }
     constexpr int XL = 24;                    // texto da caixa e da lista (o seletor fica antes)
     constexpr int Y_CAIXA = 42, H_CAIXA = 24;
@@ -407,18 +436,21 @@ bool acessarPc() {
 
     for (;;) {
         sistema::tick();
-        if (sistema::bloqueioPendente()) return true;
+        if (sistema::bloqueioPendente()) return Sub::Bloquear;
+        // Um PC pediu acesso (ou já entrou, pela rede local) enquanto isso: a tela do app cuida.
+        if (m5remote::estado() == Estado::Pedido || m5remote::estado() == Estado::EmSessao) return Sub::Voltar;
         barra::atualizar();
         if (sel == 0) campo::piscar(c);
         teclado::Evento ev;
         while (teclado::proximo(ev)) {
             if (ev.tipo == teclado::Tipo::Atalho) {
-                if (ev.c == 'l') return true;
-                if (ev.c == 'q' || ev.c == 'h') return false;
+                if (ev.c == 'l') return Sub::Bloquear;
+                if (ev.c == 'h') return Sub::Minimizar;
+                if (ev.c == 'q') return Sub::Voltar;
                 continue;
             }
             if (ev.tipo != teclado::Tipo::Tecla) continue;
-            if (ev.ehEsc()) return false;
+            if (ev.ehEsc()) return Sub::Voltar;
             const Tecla t = seta(ev);
             if ((t == Tecla::Cima || t == Tecla::Baixo || t == Tecla::Tab) && (n || sel)) {
                 const int antes = sel;
@@ -438,7 +470,8 @@ bool acessarPc() {
                 if (sel == 0 && c.tam != 9) continue;
                 char id[10];
                 strlcpy(id, sel == 0 ? c.buf : rec[sel - 1].id, sizeof(id));
-                if (conectarPc(id, f) == 1) return true;
+                const Sub r = conectarPc(id, f);
+                if (r != Sub::Voltar) return r;
                 n = m5remote::recentes(rec, m5remote::MAX_RECENTES);  // pode ter entrado um PC novo
                 if (sel > n) sel = n;
                 if (topo > (n > VISIVEIS ? n - VISIVEIS : 0)) topo = 0;
@@ -461,7 +494,7 @@ bool acessarPc() {
                 desenharTela();
                 continue;
             }
-            if (ev.tecla == Tecla::Del && c.tam == 0) return false;
+            if (ev.tecla == Tecla::Del && c.tam == 0) return Sub::Voltar;
             // Digitar com o foco na lista volta para a caixa.
             if (sel != 0 && ev.tecla == Tecla::Caractere && ev.c >= '0' && ev.c <= '9') {
                 sel = 0;
@@ -474,49 +507,107 @@ bool acessarPc() {
     }
 }
 
+// --- Minimizar (seção 7) --------------------------------------------------------------------
+// O app não tem o que guardar: o state.json só diz que ele está aberto (barra e Visão de
+// tarefas). A sessão em si fica no serviço (core/m5remote).
+
+void salvarMinimizado() {
+    if (!config::idConta()[0]) return;
+    char pasta[80], arq[96], resumo[64];
+    snprintf(pasta, sizeof(pasta), "/usuarios/%s/tmp/remote", config::idConta());
+    snprintf(arq, sizeof(arq), "%s/state.json", pasta);
+    arquivos::criarPastas(pasta);
+    File f = drives::de(arq).open(arq, FILE_WRITE);
+    if (!f) { Serial.println("[remote] nao gravou o estado"); return; }
+    f.print("{}");
+    f.close();
+    const Estado e = m5remote::estado();
+    if (e == Estado::EmSessao) snprintf(resumo, sizeof(resumo), L("Acessado por %s", "Accessed by %s", "Accedido por %s"), nomeSessao());
+    else if (e == Estado::Vendo) snprintf(resumo, sizeof(resumo), L("Controlando %s", "Controlling %s", "Controlando %s"), nomeSessao());
+    else resumo[0] = 0;
+    tarefas::registrar(config::idConta(), "remote", resumo);
+}
+
+void apagarMinimizado() {
+    if (!config::idConta()[0]) return;
+    char pasta[80];
+    snprintf(pasta, sizeof(pasta), "/usuarios/%s/tmp/remote", config::idConta());
+    if (drives::montado(pasta) && drives::existe(pasta)) arquivos::apagarRecursivo(pasta);
+    tarefas::remover(config::idConta(), "remote");
+}
+
 }  // namespace
 
 Saida executar() {
+    apagarMinimizado();
     m5remote::ligar(true);
-    desenharTudo();
+    barra::definirJanela(true);
+    int foco = 0;  // 0 = a opção da tela, 1 = Minimizar, 2 = Fechar
+    auto focar = [&](int n) {
+        foco = n;
+        barra::Foco b;
+        b.item = n == 1 ? barra::Item::Minimizar : n == 2 ? barra::Item::Fechar : barra::Item::Nenhum;
+        barra::definirFoco(b);
+        seletor::desenhar(24, Y_ITEM, Fonte::R14, n == 0, corFundo());
+    };
+    enum class Fim { Nao, Fechar, Minimizar, Bloquear } fim = Fim::Nao;
+    auto depois = [&](Sub r) {  // de volta de uma tela de dentro
+        if (r == Sub::Bloquear) fim = Fim::Bloquear;
+        else if (r == Sub::Minimizar) fim = Fim::Minimizar;
+        else desenharTudo();
+    };
+    bool eraSessao = m5remote::estado() == Estado::EmSessao;
+    if (m5remote::estado() == Estado::Vendo && m5remote::soEntrada()) depois(controlar());
+    else desenharTudo();
     Estado antes = m5remote::estado();
     char errAntes[48] = "";
-    Saida saida = Saida::Fechar;
-    for (;;) {
+    while (fim == Fim::Nao) {
         sistema::tick();
-        if (sistema::bloqueioPendente()) { saida = Saida::Bloquear; break; }
+        if (sistema::bloqueioPendente()) { fim = Fim::Bloquear; break; }
         barra::atualizar();
         const Estado agora = m5remote::estado();
-        if (agora == Estado::Pedido) { perguntar(); antes = m5remote::estado(); continue; }
+        // Um PC começou a acessar o aparelho: o app sai da frente sozinho.
+        if (agora == Estado::EmSessao && !eraSessao) { fim = Fim::Minimizar; break; }
+        eraSessao = agora == Estado::EmSessao;
+        if (agora == Estado::Pedido) { perguntar(); focar(0); antes = m5remote::estado(); continue; }
         if (agora != antes || strcmp(errAntes, m5remote::ultimoErro())) {
             antes = agora;
             strlcpy(errAntes, m5remote::ultimoErro(), sizeof(errAntes));
             desenharDinamico();
+            focar(foco);
         }
         teclado::Evento ev;
-        bool sair = false;
-        while (teclado::proximo(ev)) {
+        while (fim == Fim::Nao && teclado::proximo(ev)) {
             if (ev.tipo == teclado::Tipo::Atalho) {
-                if (ev.c == 'l') { saida = Saida::Bloquear; sair = true; break; }
-                if (ev.c == 'h' || ev.c == 'q') { sair = true; break; }
+                if (ev.c == 'l') fim = Fim::Bloquear;
+                else if (ev.c == 'h') fim = Fim::Minimizar;
+                else if (ev.c == 'q') fim = Fim::Fechar;
                 continue;
             }
             if (ev.tipo != teclado::Tipo::Tecla) continue;
-            if (ev.ehEsc() || ev.tecla == Tecla::Del) { sair = true; break; }
-            if (ev.tecla == Tecla::Enter) {
-                if (m5remote::estado() == Estado::EmSessao) {
-                    m5remote::encerrarSessao();
-                } else {
-                    if (acessarPc()) { saida = Saida::Bloquear; sair = true; break; }
-                    desenharTudo();
-                }
+            const Tecla t = seta(ev);
+            if (ev.ehEsc() || ev.tecla == Tecla::Del) {
+                if (foco) focar(0);
+                else fim = Fim::Fechar;
+            } else if (t == Tecla::Tab) focar((foco + 1) % 3);
+            else if (t == Tecla::Cima && !foco) focar(1);
+            else if (t == Tecla::Baixo && foco) focar(0);
+            else if (foco && (t == Tecla::Esquerda || t == Tecla::Direita || ev.c == ',' || ev.c == '/')) focar(foco == 1 ? 2 : 1);
+            else if (t == Tecla::Enter) {
+                if (foco == 1) fim = Fim::Minimizar;
+                else if (foco == 2) fim = Fim::Fechar;
+                else if (m5remote::estado() == Estado::EmSessao) m5remote::encerrarSessao();
+                else depois(acessarPc());
             }
         }
-        if (sair) break;
     }
+    barra::definirFoco({});
+    barra::definirJanela(false);
+    if (fim == Fim::Minimizar) salvarMinimizado();
+    Serial.printf("[remote] app %s\n", fim == Fim::Minimizar ? "minimizado" : fim == Fim::Bloquear ? "fechado (bloquear)" : "fechado");
     // Sem sessão, sai do servidor e devolve a RAM do TLS. Com sessão, ela continua.
     m5remote::ligar(false);
-    return saida;
+    return fim == Fim::Bloquear ? Saida::Bloquear : Saida::Fechar;
 }
 
 }  // namespace app_remote

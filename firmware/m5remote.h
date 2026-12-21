@@ -25,6 +25,11 @@
 // Do aparelho para o PC vão as entradas (app_remote): 'C' utf8 (texto), 'V' tecla ctrl alt,
 // 'M' dx dy (i16 LE, em pixels da tela do M5), 'B' botão ação, 'W' rolagem (i8), 'Z' zoom.
 // O quadro fica num buffer de 32 KB só enquanto a sessão dura.
+//
+// Só teclado e mouse (2026-12-21): a primeira mensagem da sessão diz o que o aparelho quer,
+// 'E' 0 (a tela, como acima) ou 'E' 1 (só as entradas: o PC não captura nem manda a tela, e
+// o buffer do quadro não é alocado). No 'E' 1, 'M' vai em pixels do PC, e a cada 2 s vai um
+// 'P' + 4 bytes que o PC devolve igual: o tempo de ida e volta diz a qualidade da conexão.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -64,10 +69,16 @@ void encerrarSessao();
 const char* ultimoErro();
 
 // Pedir para acessar outro aparelho (um PC) pelo ID de 9 dígitos. Só com Estado::Pronto.
-bool pedir(const char* id9);
+bool pedir(const char* id9, bool soEntrada = false);
 // Por que o último pedido não virou sessão: "recusado", "offline", "ocupado", "invalido",
 // "voce_mesmo" ou "" (sem resposta ainda / deu certo).
 const char* resultadoPedido();
+
+// Estado::Vendo: a sessão é só de teclado e mouse?
+bool soEntrada();
+enum class Conexao : uint8_t { Medindo, Estavel, Instavel, Ruim, SemResposta };
+Conexao conexao();  // só na sessão de teclado e mouse
+int pingMs();       // média da ida e volta (-1 = ainda não mediu)
 
 // Estado::Vendo: o quadro mais novo do PC (JPEG), se ainda não foi desenhado. Depois de
 // desenhar, chamar quadroDesenhado() (manda 'A' ao PC, que libera o próximo).
@@ -83,7 +94,16 @@ struct Recente {
     char nome[33];
 };
 int recentes(Recente* out, int max);
-void esquecerPc(const char* id);
+void esquecerPc(const char* id);  // também tira a autorização dele
+
+// Cabo USB: o PC autorizado manda "remote usb" no shell e a serial passa a levar a sessão
+// (pacotes COBS, como na rede local). Enquanto isso o shell não lê a serial.
+bool iniciarUsb();
+bool usbAtivo();
+// PC sem a chave pedindo pelo cabo: o sistema mostra o pop-up de Decisão e responde.
+bool pedidoLocal(const char*& id, const char*& nome);
+void responderLocal(bool aceitar);
+void quem();  // "remote quem": imprime "aurium-remote <id> <nome>" (o PC procura o aparelho no cabo)
 
 // Chamado pelo sistema::tick().
 void atualizar();
