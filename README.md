@@ -1,134 +1,107 @@
 # Aurium Remote
 
-(Antes chamado M5Remote.)
+Liga o **M5Stack Cardputer** ao seu computador, nos dois sentidos. Faz parte do [**Aurium OS**](https://github.com/roothubsoftwares/Aurium), o sistema operacional do Cardputer.
 
-Acesso remoto ao **M5Stack Cardputer** (Aurium OS) pela internet, no estilo do AnyDesk. Cada
-instalação (o Cardputer com o Aurium e este programa no Windows) tem um **ID de 9 dígitos**.
-No Cardputer, o app **Aurium Remote** mostra o ID; no PC, digitar esse ID e aceitar o pedido no
-aparelho abre uma janela com o Cardputer desenhado e a tela dele ao vivo, e o teclado e o mouse
-do PC apertam as teclas. Também funciona ao contrário: o Cardputer digita o ID do PC e, com o
-aceite no PC, vê a tela dele e controla o mouse e o teclado.
+| | |
+|:---:|:---:|
+| ![Tela inicial no Cardputer](docs/imagens/aurium-remote.png) | ![O Cardputer como mouse](docs/imagens/teclado-e-mouse.png) |
+| O app no Cardputer | O Cardputer como mouse do PC |
 
-> **Atenção:** todo acesso precisa ser aceito no lado acessado, e a ligação com o servidor é
-> criptografada (`wss://`), mas **não há criptografia de ponta a ponta**: o servidor
-> intermediário vê a tela e as teclas. Ferramenta de desenvolvimento; rever antes de qualquer
-> versão pública.
+## O que dá para fazer
 
-## Como usar
+- **Usar o Cardputer pelo computador.** A tela dele aparece no PC, e o seu teclado e mouse apertam as teclas dele.
+- **Usar o computador pelo Cardputer.** Ver a tela do PC na mão, com zoom, e mexer o ponteiro.
+- **Teclado e mouse sem fio.** Controlar o PC sem ver a tela dele, bom para apresentações e para o sofá.
+- **Cuidar do aparelho.** Ver a bateria e o espaço, instalar apps da [Aurium Store](https://github.com/roothubsoftwares/AuriumStore) e atualizar o sistema.
 
-1. No Cardputer, com o Wi-Fi conectado, abra o app **Aurium Remote** e espere
-   "Pronto: digite este ID no PC".
-2. No PC (Windows, Python 3 com `pip install pillow numpy websockets`):
+Funciona pelo cabo USB, na mesma rede Wi-Fi ou pela internet, com um ID de 9 dígitos para cada lado.
 
-   ```powershell
-   python pc\aurium_remote.py
-   ```
+> **Antes de usar:** todo acesso é aceito por quem está sendo acessado, e a ligação com o servidor é criptografada. Mas **não há criptografia de ponta a ponta**: pela internet, o servidor intermediário consegue ver a tela e as teclas. Não use para senhas, banco ou dados sigilosos. É uma ferramenta em fase de testes.
 
-3. Digite o ID do Cardputer e clique em **Conectar** (ou clique num cartão de "Recentes").
-4. No Cardputer, aceite o pedido (**Sim**). Fechar a janela do Cardputer no PC encerra a sessão.
+## Instalar no Windows
 
-O ID do PC e as conexões recentes ficam em `%APPDATA%\Aurium Remote\config.json`.
-
-### O Cardputer acessando o PC
-
-1. Deixe o `aurium_remote.py` aberto no PC.
-2. No Cardputer, no Aurium Remote, Enter em **Acessar um PC** e digite o ID do PC (os números
-   grandes da janela do Aurium Remote).
-3. No PC, aceite o pedido. Enquanto durar, uma faixa vermelha "Controlado por…" fica no alto da
-   tela, com **Encerrar**.
-
-No Cardputer a tela do PC aparece em tela cheia. Começa no modo **mouse**; um toque no **Opt**
-troca para o modo **teclado** (as teclas digitam no PC, inclusive setas, Enter, Del, Tab e Esc).
-
-| Modo mouse | No PC |
-|---|---|
-| `;` `.` `,` `/` (ou as setas) | movem o ponteiro (segurando, acelera) |
-| Enter / segurar Enter / Espaço | clique / botão direito / duplo clique |
-| G | segura o botão esquerdo (arrastar); G de novo solta |
-| W / S | rolam |
-| `=` / `-` | zoom de 1x a 8x em volta do ponteiro |
-
-**Opt + I** mostra os controles e **Opt + Q** encerra.
-
-### O Cardputer como teclado e mouse do PC
-
-Depois de escolher o PC, o Cardputer pergunta: **Acessar a tela do PC** (acima) ou **Controlar
-mouse e teclado**. No segundo, o PC não manda a tela nem muda de resolução; o Cardputer mostra um
-desenho com o que está sendo apertado e, embaixo, a qualidade da conexão. Um toque no **Opt** troca
-entre teclado e mouse.
-
-| Mouse | No PC |
-|---|---|
-| `;` `.` `,` `/` | movem o ponteiro (duas juntas = diagonal; segurando, acelera) |
-| A ou Enter / D / E | botão esquerdo / direito / da rodinha (segurar a tecla segura o botão) |
-| Espaço / G | duplo clique / prende o botão esquerdo, para arrastar |
-| W / S | rolam |
-
-**Opt + H** minimiza sem encerrar e **Opt + Q** encerra. Quando uma sessão começa, a janela do
-programa no PC (ou o app no Cardputer, quando é o PC que acessa) se minimiza sozinha.
-
-### Controle (com a janela do Cardputer em foco)
-
-| No PC | No Cardputer |
-|---|---|
-| letras, números, símbolos, Enter, Backspace, Tab, Espaço | as mesmas teclas (o Shift do PC vale para maiúsculas e símbolos) |
-| setas | Fn + `;` `.` `,` `/` |
-| Esc | Fn + `` ` `` |
-| F1 | Fn (um toque fixa, outro destrava) |
-| Alt esquerdo ou F2 | Opt |
-| F3 | Alt |
-| Ctrl | ctrl |
-| clique numa tecla da imagem | aperta a tecla (segurar o clique = segurar a tecla) |
-
-- Aa, ctrl, opt e alt clicados na imagem ficam presos e soltam depois da próxima tecla.
-- A roda do mouse muda o tamanho; **Home** volta à tela com ~2" de diagonal. A janela fecha só pelo X.
-
-## Como funciona
-
-**Servidor** (`servidor/`, Cloudflare Workers, plano grátis): um Durable Object guarda quem está
-on-line pelo ID e repassa as mensagens entre os dois lados de uma sessão. Cada ID fica preso ao
-primeiro aparelho que o usou (o servidor guarda o SHA-256 de um segredo sorteado na instalação),
-então outro aparelho não toma o ID. Publicado em `https://aurium-remote.roothubsoftwares.workers.dev`.
+Você precisa do [Python 3](https://www.python.org/downloads/) (marque **Add python.exe to PATH**) e do [Git](https://git-scm.com/downloads). No PowerShell:
 
 ```powershell
-cd servidor; npx.cmd wrangler deploy     # publicar
-cd servidor; npx.cmd wrangler dev        # rodar no PC para testes (ws://127.0.0.1:8787/ws)
+git clone https://github.com/roothubsoftwares/AuriumRemote.git
+cd AuriumRemote
+pip install pillow numpy websockets pyserial esptool cryptography
+python pc\aurium_remote.py
 ```
 
-**No Cardputer** (`firmware/m5remote.cpp`, no Aurium em `firmware/src/core/`): sem framebuffer, o
-serviço lê a tela pela SPI em faixas de 8 linhas e manda só as que mudaram (crua ou RLE), uma
-mensagem WebSocket fragmentada por volta, no máximo ~6 voltas por segundo. Só fica conectado com
-o app aberto ou numa sessão (o TLS custa ~45 KB de RAM). As teclas recebidas entram na matriz do
-teclado (`teclado::remota`). O app é `firmware/app_remote.cpp`.
+Das próximas vezes, basta o último comando. Um instalador comum, sem o Python, ainda não existe.
 
-### Protocolo (WebSocket em `/ws`)
+No Cardputer não há nada para instalar: o app já vem no [Aurium OS](https://github.com/roothubsoftwares/Aurium/blob/main/docs/INSTALAR.md).
 
-Controle em JSON (texto):
+**Só quer o teclado e o mouse pelo cabo, ou o cartão como pendrive?** Isso não precisa deste programa. Abra o Aurium Remote no Cardputer com o cabo ligado e escolha a opção.
 
-| De | Mensagem |
+## Acessar o Cardputer pelo computador
+
+1. No Cardputer, conecte o Wi-Fi e abra o **Aurium Remote**. Ele mostra o ID.
+2. No PC, abra **Acesso remoto**, digite o ID e clique em **Conectar**.
+3. No Cardputer, responda **Sim**.
+
+Depois do Sim, ele pergunta se aquele é um **computador seguro**. Se for, o PC passa a entrar **sem perguntar, de qualquer lugar**. Marque só o seu próprio computador. Para tirar, use **Del** na lista de PCs do Cardputer.
+
+| No teclado do PC | No Cardputer |
 |---|---|
-| os dois | `{"t":"ola","id","segredo","tipo":"m5"\|"pc","nome"}` → `registrado` ou `erro id_em_uso` |
-| quem quer acessar | `{"t":"pedir","para":"<id>"}` → o outro recebe `pedido {de,nome,tipo}`; erros `offline`, `ocupado`, `invalido`, `voce_mesmo` |
-| quem foi pedido | `{"t":"resposta","de","aceito"}` → `recusado`, ou `sessao {com,nome,tipo,papel}` para os dois (`controla` / `controlado`) |
-| os dois | `{"t":"fim"}` → os dois recebem `fim {motivo}` |
+| letras, números, Enter, Backspace, Tab, Espaço | as mesmas teclas |
+| setas e Esc | setas e Esc |
+| Alt esquerdo ou F2 | Opt |
+| F1 | Fn (um toque trava, outro destrava) |
+| F3 | Alt |
 
-Dados em binário, repassados ao outro lado da sessão:
-- aparelho → PC, uma mensagem por volta: `'I'` w h (u16 LE, só na primeira), faixas
-  `'S'` y h modo (0 cru, 1 RLE) n (u16 LE) dados, e `'F'`. RGB565 big-endian; RLE = (repetições u8, pixel u16 BE).
-- PC → aparelho: `'K'` x y estado (tecla na matriz, x = coluna 0 a 13, y = linha 0 a 3) e `'R'` (solta todas).
+**O mouse também funciona:** passe por cima da tela do Cardputer e use como no computador. O botão esquerdo abre, o direito mostra as opções do item (ou volta, num lugar vazio) e a roda rola as listas. Os jogos e a instalação continuam só no teclado. Precisa do Aurium com essa função no aparelho.
 
-Com o Cardputer vendo o PC (papel `controla` no aparelho):
-- PC → aparelho: `'J'` + JPEG de 240×135 (até 30 KB). O próximo só vai depois do `'A'`.
-- aparelho → PC, a primeira da sessão: `'E'` modo (0 = quer a tela, 1 = só teclado e mouse). No modo 1
-  o PC não manda `'J'`, e devolve igual cada `'P'` + 4 bytes (mede a ida e volta, a cada 2 s).
-- aparelho → PC: `'A'` (desenhou), `'C'` texto UTF-8, `'V'` tecla do Windows (VK) ctrl alt,
-  `'M'` dx dy (i16 LE, em pixels da tela do Cardputer), `'B'` botão (1 esquerdo, 2 direito, 3 rodinha) ação
-  (0 solta, 1 aperta, 2 clique, 3 duplo), `'W'` rolagem (i8), `'Z'` zoom (0 a 3).
+Também dá para clicar nas teclas do desenho. Fora da tela, a roda do mouse muda o tamanho, e **Home** volta ao tamanho inicial. Fechar a janela encerra o acesso.
 
-## Arquivos
+## Acessar o computador pelo Cardputer
 
-| Arquivo | O que é |
+1. Deixe o programa aberto no PC. O ID dele aparece em **Acesso remoto**.
+2. No Cardputer, abra o **Aurium Remote** e escolha **Ver a tela de um PC** ou **Teclado e mouse**.
+3. Digite o ID do PC, ou escolha um que já conectou antes.
+4. No PC, aceite o pedido. Uma faixa vermelha com **Encerrar** fica na tela enquanto durar.
+
+**Opt + M** troca entre mouse e teclado, **Opt + X** encerra e **Opt + I** mostra a ajuda.
+
+| No modo mouse | O que faz |
 |---|---|
-| `pc/aurium_remote.py`, `pc/cardputer.png` | programa do PC e desenho do Cardputer (763×487) |
-| `servidor/` | Worker + Durable Object (`src/index.js`, `wrangler.toml`) |
-| `firmware/` | cópia do lado do Cardputer (`m5remote.*` e o app `app_remote.*`) |
+| `;` `.` `,` `/` | movem o ponteiro |
+| Enter | clica |
+| Espaço | duplo clique |
+| G | prende o botão, para arrastar. Outro G solta |
+| W e S | rolam a página |
+| D | botão direito (vendo a tela do PC, segure o Enter) |
+| `=` e `-` | aproximam e afastam (vendo a tela do PC) |
+
+## Cuidar do aparelho pelo computador
+
+Com o Cardputer no cabo USB ou na mesma rede, o programa abre no **Início**, com o aparelho, a bateria e o espaço livre. Dali você abre a **Loja de apps** e a **Atualização**.
+
+Na primeira vez, clique em **Conectar este Cardputer** (cabo) ou **Pedir acesso** (rede) e aceite no aparelho. Para instalar, o Cardputer precisa estar com uma conta de administrador aberta. Ele pergunta antes de cada instalação e confere a assinatura do pacote.
+
+### Registros, para achar defeitos
+
+Com o **modo desenvolvedor** ligado no Cardputer (Configurações, Personalizar), o menu ganha a guia **Registros**: o que aconteceu no aparelho, do mais novo para o mais antigo. Travamentos aparecem em vermelho; lentidão e pouca memória, em laranja. **Só problemas** filtra a lista, e **Salvar para o Excel** guarda tudo num arquivo. O que é digitado no Cardputer nunca entra no registro, mas nomes de contas, redes Wi-Fi e pastas entram: confira antes de mandar a alguém.
+
+## Se não conectar
+
+| O que acontece | O que fazer |
+|---|---|
+| O PC diz que o aparelho não está disponível | Abra o Aurium Remote no Cardputer e espere **Pronto para conectar** |
+| O Cardputer não aparece pelo cabo | Use um cabo de dados e feche outros programas que usam a porta, como o monitor serial |
+| O PC pergunta se quer ligar o M5 | O aparelho está no modo de gravação. Responda que sim e ele reinicia |
+| Este PC não está mais autorizado | Ele saiu da lista do Cardputer. Use **Pedir acesso** de novo |
+
+Algo mais? Abra uma [issue](https://github.com/roothubsoftwares/AuriumRemote/issues).
+
+## Para quem programa
+
+O servidor é um Cloudflare Worker, e o protocolo é WebSocket. Está tudo em **[Como funciona](docs/COMO-FUNCIONA.md)**, inclusive como rodar o seu próprio servidor.
+
+## Os outros projetos
+
+- [**Aurium OS**](https://github.com/roothubsoftwares/Aurium): o sistema do Cardputer.
+- [**Aurium Store**](https://github.com/roothubsoftwares/AuriumStore): a loja de apps.
+
+O Aurium é independente e não é um produto da M5Stack.
